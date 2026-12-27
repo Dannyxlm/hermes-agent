@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import threading
 from typing import Any, ContextManager, Generator, Mapping, Sequence
 
-from persistence.conversation.mobile import HistoryPageCache, HistorySnapshot, ListJournal, MobileHistoryRow
+from persistence.conversation.mobile import HistoryPageCache, HistorySnapshot, ListJournal, MobileHistoryRow, widget_source_eligible
 
 from . import mobile_pages
 from ._store.timeline import _snapshot
@@ -20,6 +21,7 @@ from ._errors import refusals
 from .mobile_history import history_snapshot
 from ._store import compression
 from ._store.launches import thread_parents
+from ._store.local import local_lineage_index
 from ._store.sessions import _delegate_from_json, _own_profile_name, _session_filter_where
 from ._store.sql_common import _SQL_IN_WINDOW
 
@@ -27,18 +29,14 @@ _WIDGET_SIG_MAX_ENTRIES = 32
 _WIDGET_SIG_LOCK = threading.Lock()
 _WIDGET_SIG_CACHE: OrderedDict[str, _WidgetSigEntry] = OrderedDict()
 
-_MSG_CHECKSUM_EXPR = (
-    "COALESCE(SUM(CASE WHEN typeof(timestamp) IN ('integer', 'real') "
-    "THEN CAST(ROUND(timestamp * 1000.0) AS INTEGER) % 1000000007 ELSE 0 END), 0)"
-)
+_VISIBLE_REPLY = """r.role = 'assistant' AND (r.active = 1 OR r.compacted = 1)
+    AND COALESCE(r.finish_reason, '') != 'tool_calls'
+    AND length(trim(COALESCE(r.content, ''), char(9)||char(10)||char(13)||' ')) > 0"""
 
 
 @dataclass(frozen=True)
 class _WidgetSigEntry:
     data_version: tuple[Any, ...]
-    msg_count: int
-    max_msg_id: int
-    msg_ts_checksum: int
     session_revs: dict[str, tuple[Any, Any]]
     msg_stats_by_session: dict[str, tuple[Any, Any, Any]]
     signature: tuple[tuple[Any, ...], ...]
@@ -86,10 +84,7 @@ def _fetch_message_stats_for_sessions(
                    reply.id, reply.timestamp
             FROM requested req
             LEFT JOIN messages reply ON reply.id = (
-                SELECT r.id FROM messages r WHERE r.session_id = req.id AND r.role = 'assistant'
-                  AND (r.active = 1 OR r.compacted = 1)
-                  AND COALESCE(r.finish_reason, '') != 'tool_calls'
-                  AND length(trim(COALESCE(r.content, ''), char(9)||char(10)||char(13)||' ')) > 0
+                SELECT r.id FROM messages r WHERE r.session_id = req.id AND {_VISIBLE_REPLY}
                 ORDER BY r.id DESC LIMIT 1)
         """, chunk)
         for row in rows:
@@ -97,9 +92,39 @@ def _fetch_message_stats_for_sessions(
     return result
 
 
+def _widget_stats(holder, session_revs, cached):
+    """Prove unchanged tips by indexed seeks, including edits that skip transcript_revision."""
+    if cached is None:
+        return _fetch_message_stats_for_sessions(holder, list(session_revs))
+    clean = [sid for sid, rev in session_revs.items() if cached.session_revs.get(sid) == rev]
+    stats = {}
+    for start in range(0, len(clean), 400):
+        chunk = clean[start:start + 400]
+        # If the cached reply is still the physical tail and still visible, nothing
+        # earlier can displace it. Empty sessions also need no reverse reply scan.
+        rows = holder._read_all(f"""
+            WITH requested(id) AS (VALUES {','.join('(?)' for _ in chunk)})
+            SELECT req.id, r.id, r.timestamp, ({_VISIBLE_REPLY}),
+                   (SELECT MAX(m.timestamp) FROM messages m INDEXED BY idx_messages_session
+                    WHERE m.session_id = req.id AND m.timestamp {_SQL_IN_WINDOW})
+            FROM requested req LEFT JOIN messages r ON r.id = (
+                SELECT MAX(t.id) FROM messages t WHERE t.session_id = req.id)
+        """, chunk)
+        for sid, tail, at, visible, latest in rows:
+            if tail is None:
+                stats[sid] = (None, None, None)
+            elif visible and tail == cached.msg_stats_by_session[sid][1]:
+                stats[sid] = (latest, tail, at)
+    dirty = [sid for sid in session_revs if sid not in stats]
+    if dirty:
+        stats.update(_fetch_message_stats_for_sessions(holder, dirty))
+    return stats
+
+
 class SQLiteMobileReads:
     def __init__(self, store: SQLiteStore) -> None:
         self._store = store
+        self._snapshot_version = None
 
     def history_snapshot(self) -> ContextManager[HistorySnapshot]:
         return history_snapshot(self._store.holder())
@@ -183,7 +208,7 @@ class SQLiteMobileReads:
             return thread_parents(holder, _own_profile_name(holder) or "default", lineages)
 
     @contextmanager
-    def widget_snapshot(self) -> Generator[None, None, None]:
+    def widget_snapshot(self, *, track_signature: bool = False) -> Generator[None, None, None]:
         # A private read-only holder has one connection. Keep its transaction across nested
         # listing reads, but release its non-reentrant lock while those reads run.
         if not self._store.read_only:
@@ -193,6 +218,8 @@ class SQLiteMobileReads:
             with holder._read_ctx() as conn:
                 began = not conn.in_transaction
                 if began:
+                    # A probe first taken AFTER pinning can label an old cut with a newer commit.
+                    self._snapshot_version = _data_version_token(holder.db_path) if track_signature else None
                     conn.execute("BEGIN")
                     # Pin the WAL read snapshot immediately so subsequent cached signature
                     # hits and listing_rows() share one consistent SQLite cut.
@@ -201,6 +228,7 @@ class SQLiteMobileReads:
                 yield
             finally:
                 if began:
+                    self._snapshot_version = None
                     with holder._read_ctx() as conn:
                         if conn.in_transaction:
                             conn.execute("ROLLBACK")
@@ -233,7 +261,12 @@ class SQLiteMobileReads:
         holder = self._store.holder()
         db_path = getattr(holder, "db_path", None)
         cache_key = str(Path(db_path).resolve()) if db_path else None
-        dv_before = _data_version_token(db_path)
+        with refusals(holder), holder._read_ctx() as conn:
+            dv_before = _data_version_token(db_path)
+            if conn.in_transaction and self._snapshot_version != dv_before:
+                dv_before = None
+        if dv_before is not None and dv_before[0] != holder._db_file_identity:
+            dv_before = None
         cached: _WidgetSigEntry | None = None
         if cache_key is not None:
             with _WIDGET_SIG_LOCK:
@@ -244,7 +277,21 @@ class SQLiteMobileReads:
 
         with refusals(holder):
             clauses, params = _session_filter_where(exclude_children=True, settled="exclude")
-            clauses.append("s.hidden = 0")
+            # Resolve raw spellings once from the covering source index. Filter only
+            # seeds: a continuation can have a different source from its listed root.
+            sources = [r[0] for r in holder._read_all("SELECT DISTINCT source FROM sessions")
+                       if widget_source_eligible(r[0])]
+            # Reset receipts can join segments without a parent edge. Retain any
+            # independently listable receipt segments as well as the graph walk.
+            with holder._read_ctx() as conn:
+                superseded, heads = local_lineage_index(conn)
+            receipt_ids = {sid for _, lineage in heads.values() for sid in lineage}
+            source_filter = "s.source IN (SELECT value FROM json_each(?))"
+            params.append(json.dumps(sources))
+            if receipt_ids:
+                source_filter = f"({source_filter} OR s.id IN (SELECT value FROM json_each(?)))"
+                params.append(json.dumps(sorted(receipt_ids)))
+            clauses.extend(("s.hidden = 0", source_filter))
             # Metadata-only member scan (no per-session message subqueries).
             session_rows = holder._read_all(f"""
                 WITH RECURSIVE members(id) AS (
@@ -261,74 +308,16 @@ class SQLiteMobileReads:
                        s.model_config, s.started_at, s.ended_at, s.end_reason, s.title,
                        s.archived, s.hidden, s.last_read_at, s.last_activity_at,
                        s.message_count, s.transcript_revision, s.settled
-                FROM sessions s JOIN members m ON m.id = s.id
+                FROM members m CROSS JOIN sessions s ON s.id = m.id
                 ORDER BY s.id
             """, params)
 
-            agg = holder._read_one(
-                f"SELECT COUNT(*), COALESCE(MAX(id), 0), {_MSG_CHECKSUM_EXPR} FROM messages"
-            )
-            msg_count = int(agg[0]) if agg else 0
-            max_msg_id = int(agg[1]) if agg else 0
-            msg_ts_checksum = int(agg[2]) if agg else 0
-
-            member_ids = [row[0] for row in session_rows]
-            member_id_set = set(member_ids)
             session_revs = {row[0]: (row[14], row[15]) for row in session_rows}
-            msg_stats: dict[str, tuple[Any, Any, Any]] | None = None
-
-            if cached is not None:
-                stale_member_ids = [
-                    sid for sid in member_ids
-                    if sid not in cached.msg_stats_by_session
-                    or cached.session_revs.get(sid) != session_revs[sid]
-                ]
-                if (
-                    msg_count == cached.msg_count
-                    and max_msg_id == cached.max_msg_id
-                    and msg_ts_checksum == cached.msg_ts_checksum
-                ):
-                    msg_stats = {
-                        sid: cached.msg_stats_by_session[sid]
-                        for sid in member_ids
-                        if sid in cached.msg_stats_by_session
-                    }
-                    if stale_member_ids:
-                        msg_stats.update(_fetch_message_stats_for_sessions(holder, stale_member_ids))
-                elif msg_count >= cached.msg_count and max_msg_id >= cached.max_msg_id:
-                    delta = holder._read_one(
-                        f"SELECT COUNT(*), {_MSG_CHECKSUM_EXPR} FROM messages WHERE id > ?",
-                        (cached.max_msg_id,),
-                    )
-                    appended_count = int(delta[0]) if delta else 0
-                    appended_checksum = int(delta[1]) if delta else 0
-                    if (
-                        appended_count == msg_count - cached.msg_count
-                        and appended_checksum == msg_ts_checksum - cached.msg_ts_checksum
-                    ):
-                        touched = holder._read_all(
-                            "SELECT DISTINCT session_id FROM messages WHERE id > ?",
-                            (cached.max_msg_id,),
-                        )
-                        dirty_ids = [
-                            row[0] for row in touched if row[0] in member_id_set
-                        ]
-                        if stale_member_ids:
-                            dirty_set = set(dirty_ids)
-                            dirty_ids.extend(sid for sid in stale_member_ids if sid not in dirty_set)
-                        msg_stats = {
-                            sid: cached.msg_stats_by_session[sid]
-                            for sid in member_ids
-                            if sid in cached.msg_stats_by_session
-                        }
-                        if dirty_ids:
-                            msg_stats.update(_fetch_message_stats_for_sessions(holder, dirty_ids))
-
-            if msg_stats is None:
-                msg_stats = _fetch_message_stats_for_sessions(holder, member_ids)
+            msg_stats = _widget_stats(holder, session_revs, cached)
 
             signature = tuple(
-                (*tuple(row), *msg_stats.get(row[0], (None, None, None)))
+                (*tuple(row), row[0] in superseded,
+                 tuple(heads[row[0]][1]) if row[0] in heads else (), *msg_stats[row[0]])
                 for row in session_rows
             )
 
@@ -337,9 +326,6 @@ class SQLiteMobileReads:
             if dv_after == dv_before:
                 entry = _WidgetSigEntry(
                     data_version=dv_before,
-                    msg_count=msg_count,
-                    max_msg_id=max_msg_id,
-                    msg_ts_checksum=msg_ts_checksum,
                     session_revs=session_revs,
                     msg_stats_by_session=msg_stats,
                     signature=signature,

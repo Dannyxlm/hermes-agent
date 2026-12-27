@@ -130,3 +130,74 @@ def test_a_compressed_chat_keeps_its_root_identity_and_latest_reply(inbox):
     items = {item["session_id"]: item for item in inbox.get().json()["items"]}
     assert "tip" not in items
     assert items["root-chat"]["reply"]["at"] == 9000
+
+
+def test_widget_limits_durable_work_to_inbox_lineages(inbox, monkeypatch):
+    from persistence.sqlite.conversation import mobile
+    from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+
+    inbox.chat("scheduled", "cron", at=1)
+    inbox.chat("visible", "\u2003GUI\t", at=2)
+    with SessionDB(db_path=inbox.path) as db:
+        db.end_session("visible", end_reason="compression")
+    inbox.chat("continuation", "cron", at=3, parent_session_id="visible")
+    fetched = []
+    listed = []
+    stats = mobile._fetch_message_stats_for_sessions
+    listing = SQLiteSessionRepository.listing_rows
+
+    def record_stats(holder, ids):
+        fetched.extend(ids)
+        return stats(holder, ids)
+
+    def record_listing(*args, **kwargs):
+        rows = listing(*args, **kwargs)
+        listed.extend(row["id"] for row in rows)
+        return rows
+
+    monkeypatch.setattr(mobile, "_fetch_message_stats_for_sessions", record_stats)
+    monkeypatch.setattr(SQLiteSessionRepository, "listing_rows", record_listing)
+    first = inbox.get()
+    item = next(i for i in first.json()["items"] if i["session_id"] == "visible")
+    assert item["reply"]["at"] == 3
+    assert {"visible", "continuation"} <= set(fetched)
+    assert "scheduled" not in fetched and "scheduled" not in listed
+    inbox.chat("new-scheduled", "cron", at=4)
+    assert inbox.get(headers={"If-None-Match": first.headers["etag"]}).status_code == 304
+    assert "new-scheduled" not in fetched
+
+
+def test_raw_reply_visibility_change_invalidates_widget(inbox):
+    inbox.chat("visible", "desktop", at=1)
+    with SessionDB(db_path=inbox.path) as db:
+        db.append_message("visible", "assistant", "later", timestamp=2)
+    first = inbox.get()
+    with SessionDB(db_path=inbox.path) as db:
+        db.connection.execute(
+            "UPDATE messages SET finish_reason='tool_calls' WHERE session_id='visible' AND timestamp=2"
+        )
+        db.connection.commit()
+    changed = inbox.get(headers={"If-None-Match": first.headers["etag"]})
+    assert changed.status_code == 200
+    item = next(i for i in changed.json()["items"] if i["session_id"] == "visible")
+    assert item["reply"]["at"] == 1
+
+
+def test_widget_reset_receipt_changes_membership_without_a_parent_edge(inbox):
+    import json
+
+    inbox.chat("old", "api_server", at=1)
+    with SessionDB(db_path=inbox.path) as db:
+        db.end_session("old", end_reason="session_reset")
+        db.create_session("head", "local")
+    first = inbox.get()
+    assert next(i for i in first.json()["items"] if i["session_id"] == "head")["reply"] is None
+    with SessionDB(db_path=inbox.path) as db:
+        db.connection.execute(
+            "INSERT INTO state_meta(key, value) VALUES (?, ?)",
+            ("gateway.local_policy.v1:old", json.dumps({"session_id": "old", "lineage": ["old", "head"]})),
+        )
+        db.connection.commit()
+    second = inbox.get(headers={"If-None-Match": first.headers["etag"]})
+    assert second.status_code == 200
+    assert next(i for i in second.json()["items"] if i["session_id"] == "head")["reply"]["at"] == 1

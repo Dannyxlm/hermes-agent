@@ -139,3 +139,29 @@ def test_epoch_change_during_read_fails_closed(inbox_reader, monkeypatch):
     monkeypatch.setattr(mobile_widget_inbox, "page_attention", new_epoch)
     response = read()
     assert response.status_code == 409, json.loads(response.content)
+
+
+@pytest.mark.requires_wal
+def test_write_after_pin_cannot_label_old_rows_with_new_version(inbox_reader, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from persistence.sqlite.conversation.mobile import SQLiteMobileReads
+
+    path, read, _, _ = inbox_reader
+    original = SQLiteMobileReads.widget_signature
+
+    with closing(sqlite3.connect(path, check_same_thread=False, timeout=1)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+
+        def commit_after_pin(reader):
+            writer.execute("UPDATE sessions SET title='After pin' WHERE id='chat-104'")
+            writer.commit()
+            return original(reader)
+
+        monkeypatch.setattr(SQLiteMobileReads, "widget_signature", commit_after_pin)
+        first = read().json()
+        monkeypatch.setattr(SQLiteMobileReads, "widget_signature", original)
+        second = read().json()
+    assert next(i for i in first["items"] if i["session_id"] == "chat-104")["title"] != "After pin"
+    assert next(i for i in second["items"] if i["session_id"] == "chat-104")["title"] == "After pin"
+    assert second["revision"] != first["revision"]
