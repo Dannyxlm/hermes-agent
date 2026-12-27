@@ -615,6 +615,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # min_tail_user_messages: REAL (actionable) user messages guaranteed to survive in the tail.
         # 1 = single last-user anchor; raise (e.g. 3) when bulky tool outputs fill the tail budget.
         "min_tail_user_messages": 1,
+        # summary_input_max_chars: chars of old history one summary call reads. Past it, evenly spaced
+        # slices are read and the rest is skipped. None = 160000 (~48K tokens); raise it when the
+        # compression model and its fallbacks have room (600000 is ~180K tokens). Lean tail_mode only.
+        "summary_input_max_chars": None,
         # max_attempts: retry rounds before a turn gives up with "max compression attempts reached".
         # Raise (e.g. 6) for tool-schema-heavy sessions. Validated >= 1, cap 10.
         "max_attempts": 3,

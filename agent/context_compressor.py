@@ -2539,7 +2539,7 @@ class ContextCompressor(
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
-        custom_providers: list | None = None,
+        custom_providers: list | None = None, summary_input_max_chars: Any = None,
     ):
         self.model, self.base_url, self.api_key, self.provider, self.api_mode = model, base_url, api_key, provider, api_mode
         # "lean" = small clamped tail + verbatim-user summary section; "legacy" = 0.20*window tail.
@@ -2572,6 +2572,9 @@ class ContextCompressor(
         # distinct reason + rearm snapshot instead of every iteration.
         self._last_reclaim_block_warn: tuple[str, int] | None = None
         self.min_tail_user_messages = min_tail_user_messages
+        # Raise-only: below the built-in cap the summary would lose text no window asks it to lose.
+        self.summary_input_max_chars = max(
+            self._SUMMARY_INPUT_MAX_CHARS, self._coerce_max_tokens(summary_input_max_chars) or 0)
         self.summary_target_ratio = max(0.10, min(summary_target_ratio, 0.80))
         self.quiet_mode = quiet_mode
         # Usable input = context_length - max_tokens; only a positive int counts as a reservation.
@@ -3422,7 +3425,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         if getattr(self, "tail_mode", "lean") == "lean":
             records = self._serialize_records_for_summary(turns_to_summarize)
             slices: list = []
-            content_to_summarize, coverage = self._sample_summary_records(records, slices)
+            content_to_summarize, coverage = self._sample_summary_records(
+                records, slices, cap=getattr(self, "summary_input_max_chars", None))
             self._record_summary_input_coverage(coverage)
             # Typed turns (#146750): user, assistant tool_calls and tool output each keep their real role.
             # Typed rows (async-delegation results, notices; not /steer) and flagged nudges are not user input.
