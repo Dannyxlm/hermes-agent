@@ -122,6 +122,9 @@ class ClientCapabilitiesParams(Params):
     #: ``changed``, ``tombstoned``) at most every 250 ms, and the payload-free frame is no longer
     #: sent to it. Send only when ``mobile.capabilities`` lists ``session_change_cursor``.
     session_change_cursor: bool = False
+    #: Client renders batched schedule approval cards with per-job selection (``jobs`` -> ``include``).
+    #: Send only when ``mobile.capabilities`` lists ``schedule_job_selection``.
+    schedule_job_selection: bool = False
     #: The client is the Desktop app connected to a backend on its own machine (its connection mode is
     #: local). Counted only on a connection that redeemed a native ticket minted over this machine's
     #: private control socket; it is what makes the welcome trial and first-run onboarding available
@@ -153,6 +156,8 @@ class ClientCapabilitiesResult(Result):
     declines_not_shown: bool = False
     #: Version of the ``sessions.changed`` cursor protocol this backend speaks (0 = none).
     session_change_cursor: int = 0
+    #: Version of batched schedule job selection opt-in this backend speaks (0 = none).
+    schedule_job_selection: int = 0
     #: A canonical owner on this backend admits ``clarify_batch`` on ``prompt.submit``: the turn's
     #: multi-question clarify arrives as ONE ``clarify`` request answered with ``clarify.lock``, not
     #: one card per question. An older owner refuses the unknown key, so a client declares it only when

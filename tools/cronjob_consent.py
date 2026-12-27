@@ -406,8 +406,11 @@ def proactive_enabled() -> bool:
 
 # ---- asking -------------------------------------------------------------------------------------
 
-def _skip_reason(pattern_key: str) -> Optional[str]:
-    return schedule_card.schedule_card_skip_reason(session_key=gate.get_current_session_key(), live=True, pattern_key=pattern_key)
+def _skip_reason(pattern_key: str, *, honor_standing_grant: bool = True) -> Optional[str]:
+    return schedule_card.schedule_card_skip_reason(
+        session_key=gate.get_current_session_key(), live=True, pattern_key=pattern_key,
+        honor_standing_grant=honor_standing_grant,
+    )
 
 
 def _refuse_unwatched(action: str, name: str) -> None:
@@ -422,10 +425,11 @@ def _refuse_unwatched(action: str, name: str) -> None:
 
 
 def ask_card(*, action: str, name: str, description: str, display_target: str, kind: str = "schedule",
-             once_only: bool = False, pattern_key: str = CREATE_KEY, jobs: Optional[list] = None) -> Optional[dict]:
+             once_only: bool = False, pattern_key: str = CREATE_KEY, jobs: Optional[list] = None,
+             honor_standing_grant: bool = True) -> Optional[dict]:
     """Show one schedule card; the gate result on approval (``include`` = 1-based jobs kept on a batched
     card), None when no card can be shown here; raises ``ScheduleDeclined`` otherwise."""
-    reason = _skip_reason(pattern_key)
+    reason = _skip_reason(pattern_key, honor_standing_grant=honor_standing_grant)
     if reason:
         logger.info("cronjob %s %r applied without a card: %s", action, name, reason)
         return None

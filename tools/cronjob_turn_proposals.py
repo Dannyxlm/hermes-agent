@@ -160,6 +160,10 @@ def _ask_individual(proposals: list[_Proposal]) -> tuple[set[int], str]:
     kept: set[int] = set()
     last_refusal = ""
     key = consent.gate.get_current_session_key()
+    # A broader grant chosen on card 1 applies to later turns, never silently saving remaining
+    # proposals from this same reply that the user has not seen yet. Only a grant that already
+    # existed before this loop started skips cards here.
+    was_preapproved = consent.gate.is_approved(key, consent.CREATE_KEY)
     for i, proposal in enumerate(proposals, 1):
         job = proposal.job
         request = job.get(REQUEST)
@@ -170,6 +174,7 @@ def _ask_individual(proposals: list[_Proposal]) -> tuple[set[int], str]:
                 action="create", name=job["name"], description=description,
                 display_target=f"<cronjob_manage> (schedule \"{job['name']}\")",
                 jobs=None,
+                honor_standing_grant=was_preapproved,
             )
         except consent.ScheduleDeclined as declined:
             payload = json.loads(declined.args[0])
@@ -181,7 +186,7 @@ def _ask_individual(proposals: list[_Proposal]) -> tuple[set[int], str]:
                 break
             continue
         if result is None:
-            if consent.gate.is_approved(key, consent.CREATE_KEY):
+            if was_preapproved and consent.gate.is_approved(key, consent.CREATE_KEY):
                 kept.update(range(i, len(proposals) + 1))
                 return kept, (_GRANTED if len(kept) == len(proposals) else "")
             last_refusal = ("nobody could answer a card when the turn ended (the chat closed or went unattended); "

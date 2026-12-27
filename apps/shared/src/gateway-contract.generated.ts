@@ -2777,6 +2777,7 @@ export interface GatewayCapabilitiesResult {
 export interface ClientCapabilitiesParams {
   server_requests?: boolean
   session_change_cursor?: boolean
+  schedule_job_selection?: boolean
   desktop_local?: boolean
   cards?: CardsCapability | null
   client?: CanonicalClientIdentity | null
@@ -2822,6 +2823,7 @@ export interface ClientCapabilitiesResult {
   server_requests: string[]
   declines_not_shown?: boolean
   session_change_cursor?: number
+  schedule_job_selection?: number
   canonical_clarify_batch?: boolean
   cards?: number
   client_activity?: boolean

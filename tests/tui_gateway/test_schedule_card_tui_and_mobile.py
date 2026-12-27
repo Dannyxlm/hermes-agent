@@ -347,3 +347,127 @@ def test_legacy_mobile_individual_cards_stop_immediately_on_dismiss_by_input(mon
     assert kept == set()
     assert "dismissed" in refusal
     assert len(asked) == 1, "must stop immediately after dismissal by input without showing card #2"
+
+
+def test_mobile_capabilities_advertises_schedule_job_selection():
+    """mobile.capabilities advertises schedule_job_selection v1 so Hermex iOS can opt in safely."""
+    from tui_gateway import server
+
+    resp = server.handle_request({"id": "cap-1", "method": "mobile.capabilities", "params": {}})
+    result = resp["result"]
+    assert "schedule_job_selection" in result["features"]
+    assert result["feature_versions"]["schedule_job_selection"] == 1
+
+
+def test_client_capabilities_schedule_job_selection_enables_batched_cards_for_opted_in_mobile():
+    """A legacy-mobile socket that opts into schedule_job_selection receives batched cards, while an
+    older legacy-mobile socket attached to the same session still forces individual cards."""
+    from tui_gateway import server_requests
+    from tui_gateway.compute_host_bridge import _session_is_legacy_mobile
+    from tui_gateway.connection_capabilities import apply_client_capabilities
+    from tui_gateway.contracts.liveness import ClientCapabilitiesParams, ClientCapabilitiesResult
+
+    class _Peer:
+        def __init__(self, *, legacy_mobile: bool = True, schedule_job_selection: bool = False):
+            self.legacy_mobile = legacy_mobile
+            self.schedule_job_selection = schedule_job_selection
+
+    class _Fanout:
+        def __init__(self, peers):
+            self._peers = peers
+        def transports(self):
+            return list(self._peers)
+
+    params = ClientCapabilitiesParams.model_validate(
+        {"server_requests": True, "schedule_job_selection": True}
+    )
+    assert params.schedule_job_selection is True
+
+    new_phone = _Peer(legacy_mobile=True, schedule_job_selection=False)
+    assert _session_is_legacy_mobile({"transport": new_phone}) is True
+
+    try:
+        result = apply_client_capabilities(new_phone, {"server_requests": True, "schedule_job_selection": True})
+        validated = ClientCapabilitiesResult.model_validate(result)
+        assert validated.schedule_job_selection == 1
+        assert new_phone.schedule_job_selection is True
+        assert _session_is_legacy_mobile({"transport": new_phone}) is False
+
+        old_phone = _Peer(legacy_mobile=True)
+        assert _session_is_legacy_mobile({"transport": _Fanout([new_phone, old_phone])}) is True
+    finally:
+        server_requests.advertise(new_phone, False)
+
+
+def test_individual_fallback_does_not_auto_save_unseen_jobs_after_mid_turn_grant(monkeypatch):
+    """Matisse Finding B: granting session/always on card #1 of an individual fallback must not
+    silently auto-save remaining proposals from the same turn that the user has not seen."""
+    key = "tui-mobile-indiv-finding-b"
+    cb = lambda _data: None
+    cb.individual_schedule_cards = True
+    monkeypatch.setitem(gate._gateway_notify_cbs, key, cb)
+    monkeypatch.setattr(gate, "get_current_session_key", lambda default="": key)
+    monkeypatch.setattr(cronjob_consent, "scripts_seen", lambda _j: ())
+    monkeypatch.setattr(cronjob_consent, "_summary", lambda j: f'"{j["name"]}" (once)')
+    monkeypatch.setattr(cronjob_consent, "_why", lambda _r: "")
+    monkeypatch.setattr(cronjob_consent, "_answer_by", lambda *_a, **_kw: "")
+
+    approved = False
+    monkeypatch.setattr(gate, "is_approved", lambda _k, _p: approved)
+
+    asked: list[dict] = []
+
+    def fake_ask_card(**kwargs):
+        nonlocal approved
+        asked.append(kwargs)
+        if len(asked) == 1:
+            # Simulates user picking "Allow for this chat" or "Always" on card #1.
+            approved = True
+            return {"approved": True, "outcome": "approved"}
+        # Card #2 MUST still be shown with honor_standing_grant=False; user declines it.
+        assert kwargs.get("honor_standing_grant") is False
+        raise cronjob_consent.ScheduleDeclined(
+            json.dumps({"success": False, "declined": True, "error": "The user declined this on the schedule card; nothing was saved."})
+        )
+
+    monkeypatch.setattr(cronjob_consent, "ask_card", fake_ask_card)
+    proposals = [
+        cronjob_turn_proposals._Proposal({"name": "Job A"}, {"name": "Job A"}),
+        cronjob_turn_proposals._Proposal({"name": "Job B"}, {"name": "Job B"}),
+    ]
+    kept, refusal = cronjob_turn_proposals._ask(proposals)
+    assert kept == {1}, "Only Job A was approved; Job B must not be silently saved"
+    assert refusal == ""
+    assert len(asked) == 2
+    assert asked[0].get("honor_standing_grant") is False
+    assert asked[1].get("honor_standing_grant") is False
+
+
+def test_individual_fallback_honors_preexisting_standing_grant(monkeypatch):
+    """When CREATE_KEY was already approved BEFORE the turn began, _ask_individual skips cards."""
+    key = "tui-mobile-indiv-preapproved"
+    cb = lambda _data: None
+    cb.individual_schedule_cards = True
+    monkeypatch.setitem(gate._gateway_notify_cbs, key, cb)
+    monkeypatch.setattr(gate, "get_current_session_key", lambda default="": key)
+    monkeypatch.setattr(cronjob_consent, "scripts_seen", lambda _j: ())
+    monkeypatch.setattr(cronjob_consent, "_summary", lambda j: f'"{j["name"]}" (once)')
+    monkeypatch.setattr(cronjob_consent, "_why", lambda _r: "")
+    monkeypatch.setattr(cronjob_consent, "_answer_by", lambda *_a, **_kw: "")
+    monkeypatch.setattr(gate, "is_approved", lambda _k, _p: True)
+
+    seen_flags: list[bool] = []
+
+    def fake_ask_card(**kwargs):
+        seen_flags.append(bool(kwargs.get("honor_standing_grant")))
+        return None  # skipped due to pre-existing standing grant
+
+    monkeypatch.setattr(cronjob_consent, "ask_card", fake_ask_card)
+    proposals = [
+        cronjob_turn_proposals._Proposal({"name": "Job A"}, {"name": "Job A"}),
+        cronjob_turn_proposals._Proposal({"name": "Job B"}, {"name": "Job B"}),
+    ]
+    kept, refusal = cronjob_turn_proposals._ask(proposals)
+    assert kept == {1, 2}
+    assert refusal == cronjob_turn_proposals._GRANTED
+    assert seen_flags == [True]

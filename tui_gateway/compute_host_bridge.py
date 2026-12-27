@@ -437,7 +437,11 @@ def _session_is_legacy_mobile(session: dict | None) -> bool:
     if transport is None:
         return False
     peers = transport.transports() if hasattr(transport, "transports") else [transport]
-    return any(getattr(peer, "legacy_mobile", False) is True for peer in peers)
+    return any(
+        getattr(peer, "legacy_mobile", False) is True
+        and not getattr(peer, "schedule_job_selection", False)
+        for peer in peers
+    )
 
 
 def _has_queued_person_input(session: dict | None) -> bool:

@@ -96,6 +96,11 @@ def apply_client_capabilities(transport, params: dict, *, on_desktop_boot=None) 
         transport.client_identity = client
     if "server_requests" in params and _is_fresh_cap(orders, order, "server_requests"):
         server_requests.advertise(transport, bool(params.get("server_requests")))
+    if "schedule_job_selection" in params and _is_fresh_cap(orders, order, "schedule_job_selection"):
+        try:
+            transport.schedule_job_selection = bool(params.get("schedule_job_selection"))
+        except (AttributeError, TypeError):
+            pass
     if "device" in params and hasattr(transport, "auth_identity") and _is_fresh_cap(orders, order, "device"):
         # The user's computer this Desktop connection can act on (null: the setting went Off).
         from gateway.user_device_bridge import declare
@@ -118,7 +123,8 @@ def apply_client_capabilities(transport, params: dict, *, on_desktop_boot=None) 
             # request need the session authority; the legacy sidecar's routes have no profile, so the app
             # applies its strictest setting there.
             "device_bridge_profiles": names_owner, "device_bridge_connections": names_owner,
-            "device_bridge_allowlist": names_owner}
+            "device_bridge_allowlist": names_owner,
+            "schedule_job_selection": 1}
 
 
 def _device_descriptor(raw) -> dict | None:

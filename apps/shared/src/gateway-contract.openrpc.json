@@ -17684,6 +17684,11 @@
             "title": "Session Change Cursor",
             "type": "boolean"
           },
+          "schedule_job_selection": {
+            "default": false,
+            "title": "Schedule Job Selection",
+            "type": "boolean"
+          },
           "desktop_local": {
             "default": false,
             "title": "Desktop Local",
@@ -17748,6 +17753,11 @@
           "session_change_cursor": {
             "default": 0,
             "title": "Session Change Cursor",
+            "type": "integer"
+          },
+          "schedule_job_selection": {
+            "default": 0,
+            "title": "Schedule Job Selection",
             "type": "integer"
           },
           "canonical_clarify_batch": {
