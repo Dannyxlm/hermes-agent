@@ -39,17 +39,18 @@ def _consent_kind(data: dict) -> str | None:
 
 def _settled_choice(entry_or_data, choice: str) -> str:
     """The scope a *choice* settles as: an owner's ``session``/``always`` on a Smart-DENY request is a
-    one-time override for that request only (it never persists a grant); an ``always`` for a request
-    raised without the Always tier (``allow_permanent`` false) settles as its widest offered tier.
+    one-time override for that request only (it never persists a grant); a tier the request was raised
+    without (``allow_session`` / ``allow_permanent`` false) settles as its widest offered tier, so an
+    older client's ``session`` on a one-call card answers that call instead of leaving it to time out.
     Consent kinds keep the raw choice so their per-call refusal of reusable scopes still applies."""
     data = entry_or_data.data if hasattr(entry_or_data, "data") else entry_or_data
     if _consent_kind(data) is not None:
         return choice
     if choice in ("session", "always") and data.get("smart_denied"):
         return "once"
-    if choice != "always" or data.get("allow_permanent", True) is not False:
-        return choice
-    return "session" if data.get("allow_session", True) is not False else "once"
+    if choice == "always" and data.get("allow_permanent", True) is False:
+        choice = "session"
+    return "once" if choice == "session" and data.get("allow_session", True) is False else choice
 
 
 class _ApprovalEvent(threading.Event):

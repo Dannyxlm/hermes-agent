@@ -266,6 +266,7 @@ class SessionAuthority:
         # Stop can land on the session's reusable cached agent after that turn's finalizer
         # cleared it; the next generation's adopt_agent drops it instead of starting interrupted.
         self.delivered_stops = {}
+        self.fired_stops = {}  # the same for a Stop latched before adoption and fired by it (adopt_agent)
         # session -> (generation, agent) its turn adopted. Until then the resident agent is the
         # previous turn's cached one, which pre-turn compression or a changed agent config
         # replaces, so a Stop that only reached it would let the rebuilt agent run the turn. After
@@ -1414,77 +1415,12 @@ class SessionAuthority:
         return self._receipt(row)
 
     async def interrupt(self, actor, ref, generation, *, on_stopped=None):
-        self.authorize(actor, ref, 'session:control')
-        live = self.sessions[ref.session_id]
-        wait = getattr(live, 'background_wait', None)
-
-        def _deliver_sync():
-            with live.control_handoff:
-                def apply(handle):
-                    if self.sessions.get(ref.session_id) is not live:
-                        raise AuthorityRefusal('not_found')
-                    self.authorize(actor, ref, 'session:control')
-                    if handle.execution_generation != generation:
-                        raise AuthorityRefusal('stale_generation')
-                    if handle.execution_state == 'running' and live.handed_off_generation == generation:
-                        raise AuthorityRefusal('runtime_draining')
-                    agent, parent, stopped = None, None, False
-                    if handle.execution_state == 'running':
-                        adopted_generation, agent = self.adopted.get(ref.session_id, (None, None))
-                        returned = self._execution_returned(ref, generation)
-                        # A returned turn's finished agent is not stopped, only the children it registered
-                        # (background reviews, plugin forks), which can outlive its turn.
-                        parent = agent if returned and adopted_generation == generation else None
-                        if returned or adopted_generation != generation:
-                            agent = None if returned else self.agent(ref)
-                            if not returned and not self._runs_own_agent(ref):
-                                # Accepted for this exact claim before its turn adopted an agent: whatever agent
-                                # the turn adopts for this generation must not run the work as if no Stop arrived.
-                                self.pending_stops[ref.session_id] = generation
-                        if agent is not None:
-                            self.delivered_stops[ref.session_id] = generation
-                        # Read here: once the lock is released the turn's adoption may consume both latches.
-                        stopped = generation in (
-                            self.delivered_stops.get(ref.session_id), self.pending_stops.get(ref.session_id))
-                    return handle.execution_state == 'running', agent, parent, stopped
-
-                try:
-                    running, agent, parent, stopped = live.event_stream.read_then_lock(
-                        lambda: self._handle(ref), apply)
-                except Overtaken:
-                    raise AuthorityRefusal('storage_unavailable') from None
-                # Stop hard-cancels this turn (aborts compression too) before hold/await so hold errors never skip Stop.
-                from agent.interrupt_compat import request_children_hard_interrupt, request_hard_interrupt, stamp_stop
-                from gateway.run_plugin_injection import wake_background_wait
-                wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
-                if agent is not None:
-                    stamp_stop(agent, 'user_stop')
-                    request_hard_interrupt(agent)
-                if parent is not None:
-                    request_children_hard_interrupt(parent)
-                return running, stopped
-
-        async def _deliver():
-            async with live.claim_gate:
-                return await asyncio.to_thread(_deliver_sync)
-
-        task = asyncio.create_task(_deliver())
-        try:
-            running, stopped = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-            raise
-        if on_stopped is not None:
-            on_stopped(stopped)  # delivered/latched for *generation*; strictly before wait_for_hold_stop awaits
-        if running:
+        """Stop the exact claim *generation*; returns the handle as the Stop found it."""
+        from gateway.session_thread_controls import stop_turn
+        handle = await stop_turn(self, actor, ref, generation, on_stopped)
+        if handle.execution_state == 'running':
             from gateway.session_managed_worker import wait_for_hold_stop
             await wait_for_hold_stop(self, ref.session_id, generation)  # outside the lock: the hold must carry it
-        handle = await authority_persistence(self).aio.call(self._handle, ref)
-        # Wake only the plugin wait that this accepted Stop could have targeted. A newer
-        # generation, retired runtime, or replacement wait must not inherit the signal.
-        if (wait is not None and handle.execution_generation == generation
-                and self.sessions.get(ref.session_id) is live and live.background_wait is wait):
-            wait.set()
         return handle
 
     async def _classic_turn_holds(self, route):
@@ -1564,11 +1500,14 @@ class SessionAuthority:
                 self.adopted[session_id] = (generation, agent)
                 if getattr(agent, '_job_card_settling', False) is True:
                     agent._job_card_settling = False  # the cached agent's previous turn
-                clear_old_stop = self.delivered_stops.pop(session_id, generation) != generation
+                # Both are consumed: an earlier generation's Stop may still be set on the agent (it landed late,
+                # or the turn it was fired into failed before its finalizer).
+                clear_old_stop = any([stops.pop(session_id, generation) != generation
+                                      for stops in (self.delivered_stops, self.fired_stops)])
                 stopped = self.pending_stops.get(session_id) == generation
                 if stopped:
                     del self.pending_stops[session_id]
-                    self.delivered_stops[session_id] = generation
+                    self.fired_stops[session_id] = generation
                 latched, steers = self.pending_steers.pop(session_id, (None, ()))
             clear = getattr(agent, 'clear_interrupt', None)
             if clear_old_stop and clear is not None:

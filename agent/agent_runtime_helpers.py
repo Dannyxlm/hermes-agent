@@ -3086,8 +3086,8 @@ def _record_bench_hint(context: dict[str, Any], reset_at: Any) -> None:
 
 
 def _set_reset_from_retry_after(context: dict[str, Any], retry_after: Any) -> None:
-    seconds = parse_retry_after_seconds(retry_after)
-    if seconds is not None:
+    # 0 (negative and past values clamp to it) names no usable wait: the next source is read instead.
+    if seconds := parse_retry_after_seconds(retry_after):
         reset_at = time.time() + seconds
         _record_bench_hint(context, reset_at)
         if "reset_at" not in context:
