@@ -11,8 +11,6 @@ reaches ``_run_agent`` is byte-identical on all three turns.
 
 from __future__ import annotations
 
-import sys
-import types
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -93,6 +91,7 @@ def _make_runner(
     )
     store.load_transcript.return_value = []
     store.has_platform_message_id.return_value = False
+    store.get_model_override.return_value = None  # no saved /model: a mock here runs every turn as a fallback
     if durable_prompt_pin is not None:
         def _get_prompt_pin(_key, *, expected_session_id=None):
             if expected_session_id is not None:
@@ -635,6 +634,7 @@ async def test_channel_override_turns_keep_one_cached_agent_and_the_pin(
     monkeypatch, runtime, global_model, expected_model,
 ):
     import gateway.run as gr
+    import run_agent  # the real module: importing it registers every built-in tool, before the first signature
 
     config = GatewayConfig()
     config.platforms[Platform.DISCORD] = PlatformConfig(
@@ -642,9 +642,7 @@ async def test_channel_override_turns_keep_one_cached_agent_and_the_pin(
     )
     monkeypatch.setattr(gr, "_load_gateway_config", lambda: {"model": {"default": global_model}})
     monkeypatch.setattr(gr, "_resolve_gateway_model", lambda config=None: global_model)
-    fake_run_agent = types.ModuleType("run_agent")
-    fake_run_agent.AIAgent = _TurnAgent
-    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+    monkeypatch.setattr(run_agent, "AIAgent", _TurnAgent)
     _TurnAgent.instances = 0
 
     runner = _make_runner(monkeypatch, config)
