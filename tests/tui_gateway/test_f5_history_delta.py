@@ -136,8 +136,9 @@ def test_same_folder_cold_and_repeat_resume_keep_profile_project(f5_env, tmp_pat
     directory.mkdir()
     try:
         for home, title in ((launch, "First"), (ops, "Other")):
-            with projects_db.connect_closing(home / "projects.db") as db:
-                projects_db.create_project(db, name=title, folders=[str(directory)])
+            root, profile = projects_db.shared_projects_root(home)
+            with projects_db.connect_closing(root / "projects.db") as db:
+                projects_db.create_project(db, name=title, folders=[str(directory)], profile=profile)
         with closing(sqlite3.connect(ops / "state.db")) as conn, conn:
             conn.execute("UPDATE sessions SET cwd = ? WHERE id = 'chat-1'", (str(directory),))
         cold, warm = _resume_ops(), _resume_ops()

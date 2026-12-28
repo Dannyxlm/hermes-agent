@@ -32,7 +32,7 @@ def test_oversized_non_executable_media_path_is_exempt(tmp_path, ext, header):
 
     # Path token appears in command position (e.g. parenthesized arg or line-wrapped script token).
     cmd = f"ffmpeg -i ({media})"
-    assert list(_iter_referenced_shell_scripts(cmd)) == [media]
+    assert list(_iter_referenced_shell_scripts(cmd)) == [(media, False)]
 
     unsafe, refusal = scan_gateway_lifecycle(cmd)
     assert unsafe is False, f"unexpected refusal for {ext}: {refusal}"
@@ -45,7 +45,7 @@ def test_shebang_or_executable_or_explicit_shell_media_extension_still_blocks(tm
     shebang_wav.write_bytes(b"#!/bin/sh\n" + b"# padding\n" * (120 * 1024))
     shebang_wav.chmod(0o644)
     cmd_shebang = f"echo ok; {shebang_wav}"
-    assert list(_iter_referenced_shell_scripts(cmd_shebang)) == [shebang_wav]
+    assert list(_iter_referenced_shell_scripts(cmd_shebang)) == [(shebang_wav, False)]
     unsafe, refusal = scan_gateway_lifecycle(cmd_shebang)
     assert unsafe is True and refusal is not None
 
@@ -54,7 +54,7 @@ def test_shebang_or_executable_or_explicit_shell_media_extension_still_blocks(tm
     exec_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * (1024 * 1024 + 64))
     exec_png.chmod(0o755)
     cmd_exec = f"echo ok; {exec_png}"
-    assert list(_iter_referenced_shell_scripts(cmd_exec)) == [exec_png]
+    assert list(_iter_referenced_shell_scripts(cmd_exec)) == [(exec_png, False)]
     unsafe2, refusal2 = scan_gateway_lifecycle(cmd_exec)
     assert unsafe2 is True and refusal2 is not None
 

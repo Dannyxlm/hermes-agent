@@ -1,5 +1,4 @@
 """Consume one process launch's provenance before profile switching or tool environment capture."""
-from persistence.core.launches import best_effort
 import os
 from uuid import uuid4
 
@@ -56,11 +55,3 @@ def launch_record(fields, child_profile, *, launch_id=None):
                 launcher_profile=launcher, launcher_session_id=fields['started_by_session'],
                 child_profile=child_profile, title=fields.get('launch_title'),
                 parent_launch_id=fields.get('parent_launch_id'))
-
-
-@best_effort
-def record_for_db(db, fields):
-    if db is None:
-        return None
-    record = launch_record(fields, db._own_profile_name() or 'default')
-    return db.record_launch(**record) if record else None

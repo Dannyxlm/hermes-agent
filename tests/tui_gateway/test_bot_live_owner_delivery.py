@@ -33,6 +33,8 @@ def test_refused_input_reports_a_failed_terminal_outcome():
         "_record_turn_marker": lambda *args, **kwargs: "marker",
         "_prepare_turn_input": lambda *args: None,
         "_release_turn_scopes": noop, "_post_turn_housekeeping": noop,
+        "_finalize_sidecar_settle_after_run": noop, "_release_sidecar_turn_lease": noop,
+        "_flush_deferred_mobile_push_complete": noop,
         "_clear_inflight_turn": noop,
         "_mobile_push_finish": lambda session, status: notification_outcomes.append(status),
         # Hosted room member sessions drop their bot_room slot at turn end (#106847); a canonical chat is not one.

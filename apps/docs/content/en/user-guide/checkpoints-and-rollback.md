@@ -29,7 +29,7 @@ This safety net is powered by an internal **Checkpoint Manager** that keeps a si
 Checkpoints are taken automatically before:
 
 - **File tools** — `write_file` and `patch`
-- **Destructive terminal commands** — `rm`, `rmdir`, `cp`, `install`, `mv`, `sed -i`, `truncate`, `dd`, `shred`, output redirects (`>`), and `git reset`/`clean`/`checkout`
+- **Destructive terminal commands** — such as `rm`, `cp`, `mv`, `tee`, `sed -i`, `find -delete`, `truncate`, `dd`, output redirects to a file (`>`, `>>`; not `2>&1` or `>/dev/null`), inline code that writes files, and `git reset`/`clean`/`checkout`/`restore`/`stash`
 
 The agent creates **at most one checkpoint per directory per turn**, so long-running sessions don't spam snapshots.
 

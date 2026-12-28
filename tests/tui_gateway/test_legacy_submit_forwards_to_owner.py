@@ -193,6 +193,31 @@ def test_forwarded_controls_reach_only_the_exact_owner_admission(monkeypatch, tm
         db.close()
 
 
+def test_a_forwarded_page_widget_prompt_stays_hidden(monkeypatch, tmp_path):
+    """Its text is the page's, so the owner must not take it for words the person typed."""
+    db = open_persistence(profile_scope(home=tmp_path))
+    sid, key, _turns, _emitted = _legacy(monkeypatch, db)
+    try:
+        seed_session(db, key, "test")
+        epoch = db.runtime.begin_epoch(instance_id="gateway")
+        db.admissions.admit(epoch=epoch, principal_id="bot", session_id=key, request_id="dm", payload={"text": "DM"})
+        db.admissions.claim(epoch=epoch, session_id=key)
+        _owner(monkeypatch, db, key, epoch)
+        for text, extra in (("widget", {"display_kind": "hidden"}), ("typed", {})):
+            reply = server.handle_request({"id": text, "method": "prompt.submit",
+                                           "params": {"session_id": sid, "text": text, **extra}})
+            assert "error" not in reply, reply
+        rows = {row.payload["text"]: row.payload for row in db.admissions.list(session_id=key)}
+        assert rows["widget"]["display_v1"]["kind"] == "hidden" and "display_v1" not in rows["typed"]
+    finally:
+        server._sessions[sid]["_finalized"] = True
+        for worker in threading.enumerate():
+            if worker.name == f"owner-forward-{key[:24]}":
+                worker.join(5)
+        server._sessions.pop(sid, None)
+        db.close()
+
+
 def test_relay_loss_is_not_an_owner_completion():
     from tui_gateway import owner_forward
     session, emitted = {"history_lock": threading.RLock()}, []

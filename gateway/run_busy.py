@@ -409,12 +409,12 @@ class GatewayBusySessionMixin:
         self, session_key: Optional[str], source: SessionSource, pending_event: Optional[MessageEvent], pending: str,
         *, private: Optional[bool] = None,
     ) -> Any:
-        """The binding a drained follow-up turn runs under (``_run_agent_queued_followup``): its own
-        event, or, with none (a late /steer, interrupt text), a carry-over event for its text
-        (``_carry_over_event``): the turn's actor, and no producer, since it is the person's input.
-        The event carries *private* when given: the verdict restart recovery took for this turn, so
-        the shutdown check reading the running event agrees with the marker and the ledgered final."""
+        """The binding a drained follow-up turn runs under (``_run_agent_queued_followup``): its own event, or, with
+        none (a late /steer, interrupt text), a carry-over event for its text (``_carry_over_event``): the turn's
+        actor, and no producer. The event carries *private* when given: restart recovery's verdict for this turn."""
+        from agent.prompt_suggestion import _owner_typed_var
         from gateway.session_context import scoped_turn_actor
+        _owner_typed_var.set(False)  # a late steer names no author, so it is no proof; the admission resets this
         event = pending_event if pending_event is not None else self._carry_over_event(session_key, source, pending)
         if private is not None:
             event._reply_private = private

@@ -19,6 +19,7 @@ from gateway.restart import (
     systemd_stop_timeout_s,
 )
 from gateway.run_adapters import GatewayAdapterLifecycleMixin
+from gateway.run_platform_reconcile import GatewayPlatformReconcileMixin
 from gateway.run_profile_reconcile import GatewayProfileReconcileMixin
 from gateway.shutdown_budget import (
     build_shutdown_budget,
@@ -278,6 +279,12 @@ async def test_profile_rescan_aborts_quietly_after_await_when_shutdown_begins_wi
     assert await runner._create_adapter_off_loop_deps(Platform.TELEGRAM, SimpleNamespace(enabled=True)) is None
     assert executor_touched == []
 
+    # 3. A restart that can still be cancelled is not a teardown: the platform is built as usual, or it
+    #    would be missing once the restart is called off.
+    runner._draining, runner._restart_requested = False, True
+    with pytest.raises(AssertionError, match="executor must not be accessed"):
+        await runner._create_adapter_off_loop_deps(Platform.TELEGRAM, SimpleNamespace(enabled=True))
+
 
 @pytest.mark.asyncio
 async def test_systemd_signal_stop_with_infinite_drain_config_completes_without_overflow_error(monkeypatch):
@@ -472,7 +479,7 @@ async def test_profile_diff_abort_during_start_one_profile_adapters_skips_mcp_an
     assert result["served_profiles"] == ["default"]
 
     # Part B: _prepare_one_profile_adapters rolls back staged claims when abort flips between platforms.
-    class _PrepRunner(GatewayAdapterLifecycleMixin):
+    class _PrepRunner(GatewayPlatformReconcileMixin, GatewayAdapterLifecycleMixin):
         pass
 
     prep: Any = cast(Any, object.__new__(_PrepRunner))
@@ -502,7 +509,7 @@ async def test_profile_diff_abort_during_start_one_profile_adapters_skips_mcp_an
 
     staged_tg = SimpleNamespace(name="tg-adapter")
 
-    async def _prep_platform(_name, _home, platform, _cfg, _mx, _pmap):
+    async def _prep_platform(_name, _home, platform, _cfg, _mx, _pmap, *, defer_install=False):
         if platform == Platform.TELEGRAM:
             return staged_tg
         prep._draining = True  # shutdown flips mid-await on second platform!

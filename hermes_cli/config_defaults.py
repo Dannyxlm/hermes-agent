@@ -615,6 +615,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # min_tail_user_messages: REAL (actionable) user messages guaranteed to survive in the tail.
         # 1 = single last-user anchor; raise (e.g. 3) when bulky tool outputs fill the tail budget.
         "min_tail_user_messages": 1,
+        # summary_input_max_chars: chars of old history one summary call reads. Past it, evenly spaced
+        # slices are read and the rest is skipped. None = 160000 (~48K tokens); raise it when the
+        # compression model and its fallbacks have room (600000 is ~180K tokens). Lean tail_mode only.
+        "summary_input_max_chars": None,
         # max_attempts: retry rounds before a turn gives up with "max compression attempts reached".
         # Raise (e.g. 6) for tool-schema-heavy sessions. Validated >= 1, cap 10.
         "max_attempts": 3,
@@ -1770,7 +1774,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # policy-denied in cron to prevent unattended scheduling loops (messaging/clarify stay denied).
         "allow_agent_scheduling": False,
         # Hermes proposes jobs and adds suggestions on its own (off, or an unreadable value: only what you ask for).
-        "proactive": True,
+        "proactive": True, "owner_skips_cards": False,  # True: no card on turns you type (cronjob_consent.owner_turn)
         # Pre-dispatch validation: before building any agent machinery, verify the provider API key
         # resolves (unless a fallback chain exists), attached skills are ready, and delivery
         # platforms are configured. Failure -> last_status=blocked_config, ONE alert, no LLM call.

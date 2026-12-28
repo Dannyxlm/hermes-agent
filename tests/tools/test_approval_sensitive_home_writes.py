@@ -313,6 +313,16 @@ class TestFileToolShellRcGate:
             approval.clear_session(session)
 
 
+    def test_the_question_names_the_file_and_the_card_shows_its_path(self, home, monkeypatch):
+        from tools.builtin.files.guards import _check_approval_required_write
+
+        asked = {}
+        monkeypatch.setattr("approval.gate._run_approval_gate", lambda **kw: asked.update(kw) or {"approved": True})
+        assert _check_approval_required_write([str(home / ".ssh/config")]) is None
+        assert ": config. " in asked["description"] and ".ssh" not in asked["description"]
+        assert str(home / ".ssh/config") in asked["display_target"]
+
+
 class TestApprovalGatedPathsStayInsideSafeRoot:
     @pytest.mark.parametrize("target", [".bashrc", ".ssh/config"])
     def test_yolo_write_outside_safe_root_is_denied(self, tmp_path, monkeypatch, target):

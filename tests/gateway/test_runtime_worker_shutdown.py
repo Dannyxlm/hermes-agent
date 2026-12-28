@@ -70,7 +70,7 @@ async def test_profile_timeout_keeps_authority_until_physical_worker_exits(tmp_p
     registry = SessionAuthorities(launch)
     registry.add(launch, SimpleNamespace(profile_id=str(launch)))
     agent = SimpleNamespace(hard_interrupt=lambda message: stopped.set())
-    live = SimpleNamespace(task=task, route='beta-route', event_stream=SimpleNamespace(execution={'execution_generation': 2}))
+    live = SimpleNamespace(task=task, route='beta-route', control_handoff=threading.RLock(), event_stream=SimpleNamespace(execution={'execution_generation': 2}))
     authority = SimpleNamespace(sessions={'s': live}, profile_id=str(beta), pending_stops={}, adopted={},
         waiters={}, native_waiters=set(), admission_raw={}, agent=lambda ref: agent,
         _turn_workers={1: (SimpleNamespace(worker_done=done), [agent])})
@@ -144,7 +144,7 @@ async def test_unserve_keeps_ownership_without_aborting_the_reconcile(tmp_path, 
         _evict_cached_agent=lambda key: None, served_profile_names=lambda: sorted(runner._served_profile_homes),
         _live_resource_claims=lambda active: {}, _record_served_profiles=lambda active, homes: None)
     monkeypatch.setattr('hermes_cli.profiles.profiles_to_serve', lambda **kwargs: [])
-    for method in ("_unserve_profile", "_apply_profile_diff", "_open_profile_receipts", "_close_profile_receipts"):
+    for method in ("_reconcile_changed_profiles", "_finalize_profile_diff", "_unserve_profile", "_apply_profile_diff", "_open_profile_receipts", "_close_profile_receipts"):
         setattr(runner, method, getattr(GatewayProfileReconcileMixin, method).__get__(runner))
     result = await GatewayProfileReconcileMixin._apply_profile_changes(
         runner, {}, [], ['stuck', 'gone'], [], reason='watcher')
@@ -193,17 +193,17 @@ async def test_side_agent_is_owner_work_until_its_thread_unwinds(monkeypatch, tm
     from gateway.session_runtime_workers import join_authority_work, persist_work_count, uncounted_runtime_work
 
     started, release, persisted, interrupts = threading.Event(), threading.Event(), [], []
-    from hermes_state import SessionDB
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('s', source='cli')
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, 's', 'cli')
     def run_conversation(**_):
         started.set()
         release.wait(10)
         return {'final_response': 'done'}
     agent = SimpleNamespace(run_conversation=run_conversation, close=lambda: None,
                             hard_interrupt=lambda message=None: interrupts.append(message))
-    authority = SimpleNamespace(sessions={}, pending_stops={}, adopted={}, db=db)
+    authority = SimpleNamespace(sessions={}, pending_stops={}, adopted={}, persistence=db)
     runner = SimpleNamespace(_running_agents={}, session_authority=authority,
                              _persist_active_agents=lambda: persisted.append(uncounted_runtime_work(runner)))
     authority.runner = runner
@@ -348,7 +348,7 @@ def _stored_agent(home):
 
 
 def _profile_retire(agent):
-    live = SimpleNamespace(route='route', event_stream=SimpleNamespace(execution={'execution_generation': 2}))
+    live = SimpleNamespace(route='route', control_handoff=threading.RLock(), event_stream=SimpleNamespace(execution={'execution_generation': 2}))
     authority = SimpleNamespace(sessions={'s': live}, pending_stops={}, adopted={}, _managed_workers={},
                                 _turn_workers={1: (SimpleNamespace(worker_done=threading.Event()), [agent])},
                                 _side_agents={}, runner=SimpleNamespace(_running_agents={'route': agent}))
@@ -357,7 +357,7 @@ def _profile_retire(agent):
 
 def _pre_adoption_latch(agent):
     """The retire lands while the turn is still building its agent: the Stop is latched, then fired on adoption."""
-    live = SimpleNamespace(route='route', event_stream=SimpleNamespace(execution={'execution_generation': 2},
+    live = SimpleNamespace(route='route', control_handoff=threading.RLock(), event_stream=SimpleNamespace(execution={'execution_generation': 2},
                                                                        lock=threading.Lock()))
     authority = SimpleNamespace(sessions={'s': live}, pending_stops={}, pending_stop_causes={}, adopted={},
                                 delivered_stops={}, pending_steers={}, _managed_workers={},

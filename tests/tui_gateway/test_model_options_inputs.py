@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.allowance.route import SessionUsageRoute
 from hermes_cli import inventory
 from tui_gateway import methods_complete, server
 
@@ -41,7 +42,7 @@ def picker(monkeypatch, tmp_path):
 
     monkeypatch.setattr(inventory, "build_models_payload", discover)
     monkeypatch.setattr(inventory, "_apply_limits", lambda rows: rows[0].update(limit={"scope": "models"}))
-    monkeypatch.setattr(inventory, "_apply_usage", lambda rows: rows[1].update(usage={"windows": [12.5]}))
+    monkeypatch.setattr(inventory, "_apply_usage", lambda rows, **_: rows[1].update(usage={"windows": [12.5]}))
     monkeypatch.setattr(inventory, "_prewarm_pricing_async", lambda *a, **kw: None)
 
     def call(sid="draft", model="m1", **flags):
@@ -63,7 +64,7 @@ def test_real_context_fresh_sessions_coalesce_with_full_probe_and_metadata(picke
     ]
     ctx, normal = picker.builds[0]
     assert isinstance(ctx, inventory.ConfigContext)
-    assert "fixture-only-marker" in repr(ctx)
+    assert "fixture-only-marker" in repr(ctx.user_providers) and "fixture-only-marker" not in repr(ctx)
     assert "fixture-only-marker" not in repr(picker.cache)
     assert normal["probe_current_custom_provider"] and not normal["probe_custom_providers"]
     assert normal["non_blocking_catalogs"] and not normal["fast_custom_probe"]
@@ -83,6 +84,9 @@ def test_every_effective_field_and_provider_order_participates(picker):
         {"user_providers": dict(reversed(ctx.user_providers.items()))},
         {"user_providers": {**ctx.user_providers, "first": {"api_key": "second-marker"}}},
         {"custom_providers": list(reversed(ctx.custom_providers))}, {"excluded_providers": []},
+        # Two live chats on one provider, signed in to different accounts.
+        {"session_route": SessionUsageRoute("first", "https://a.invalid", "account-one")},
+        {"session_route": SessionUsageRoute("first", "https://a.invalid", "account-two")},
     ]
     for n, change in enumerate(changes, start=2):
         variant = replace(ctx, **change)
@@ -94,7 +98,7 @@ def test_every_effective_field_and_provider_order_participates(picker):
 def test_inherited_pool_rotation_is_visible_without_refresh(picker, monkeypatch):
     from hermes_cli.auth import read_credential_pool
 
-    def usage(rows):
+    def usage(rows, **_):
         rows[1]["usage"] = [item["id"] for item in read_credential_pool("fixture", backup_corrupt=False)]
 
     monkeypatch.setattr(inventory, "_apply_usage", usage)

@@ -485,6 +485,7 @@ def _auth_inventory_stamp(path: Path):
 
 
 def _model_options_key(home, ctx, params: dict) -> tuple | None:
+    from dataclasses import astuple
     from hermes_cli.config_backend import ConfigBackendUnavailable, config_cache_version
     from hermes_constants import get_default_hermes_root
     from utils import content_digest
@@ -505,9 +506,9 @@ def _model_options_key(home, ctx, params: dict) -> tuple | None:
                   _auth_inventory_stamp(root / "auth.json") if root != path else None)
     except (OSError, ConfigBackendUnavailable):
         return None
-    # ConfigContext carries ordered provider maps and live overrides, but no session ID.
-    # Provider definitions may contain credentials. Keep their fingerprint only.
-    selection = content_digest(repr(ctx).encode("utf-8", "surrogatepass"))
+    # ConfigContext carries ordered provider maps, live overrides and the session's usage route, but no
+    # session ID. Its repr hides credential-bearing fields, so digest every field. Keep the fingerprint only.
+    selection = content_digest(repr(astuple(ctx)).encode("utf-8", "surrogatepass"))
     return (str(home), config_stamp, stamps, selection,
             bool(params.get("explicit_only")), bool(params.get("include_unconfigured")),
             params.get("picker_usage") is True)

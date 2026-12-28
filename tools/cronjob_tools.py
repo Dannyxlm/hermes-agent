@@ -1106,11 +1106,12 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
     if inbox_error:
         return tool_error(inbox_error, success=False)
     shown_next_run = shown_inputs = None
+    notices: list[str] = []
     if a["approve"]:
         try:
             after = consent.merged_edit(job, updates)
             updates = consent.updates_as_shown(updates, after)
-            shown_next_run, shown_inputs = consent.approve_job_edit(job, after, updates)
+            shown_next_run, shown_inputs = consent.approve_job_edit(job, after, updates, notices=notices)
         except consent.ScheduleDeclined as declined:
             return declined.args[0]
     with cron_jobs._jobs_lock():  # the job checked is the job saved: no pause or delete slips in between
@@ -1122,8 +1123,11 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
     if updated is None:
         return tool_error(f"Job '{job['id']}' not found.", success=False)
     # An update can switch modes or delivery — echo the same guidance as create.
+    # ``previous``: what an "undo that" puts back.
+    told = {"tell_user": notices[0], "message": f"Saved without a card. Tell the user in one line: {notices[0]}",
+            "previous": {key: job.get(key) for key in updates}} if notices else {}
     return _dumps(_with_guidance(
-        {"success": True, "job": _format_job(updated)}, updated, _normalize_deliver_param(a["deliver"])))
+        {"success": True, "job": _format_job(updated), **told}, updated, _normalize_deliver_param(a["deliver"])))
 
 
 _JOBLESS_ACTIONS = {"create": _action_create, "list": _action_list}

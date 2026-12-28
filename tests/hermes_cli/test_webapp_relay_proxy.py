@@ -75,7 +75,7 @@ async def test_relay_download_waits_for_the_body_then_cancels_only_the_abandoned
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
         monkeypatch.setattr(webapp_relay_proxy, "relay_client", lambda state: client)
         path = "/api/profiles/work/export" + ("" if finish == "host_path" else "/download?ui=1")
-        request = Request({"type": "http", "app": Starlette()}, receive)
+        request = Request({"type": "http", "app": Starlette(), "headers": []}, receive)
         pending = asyncio.create_task(webapp_relay_proxy._send(request, row, "POST", path, {}, True))
         await asyncio.wait_for(packed.wait(), 2)
         if finish == "cancel":
@@ -92,7 +92,7 @@ async def test_relay_download_waits_for_the_body_then_cancels_only_the_abandoned
             else:
                 reads = 0
                 disconnected.clear()
-                retry = Request({"type": "http", "app": Starlette()}, receive)
+                retry = Request({"type": "http", "app": Starlette(), "headers": []}, receive)
                 _, saved = await asyncio.wait_for(webapp_relay_proxy._send(retry, row, "POST", path, {}, True), 1)
                 assert await saved.aread() == b"retry"
                 await saved.aclose()

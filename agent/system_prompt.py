@@ -347,7 +347,8 @@ def _cron_guidance(agent: Any) -> Optional[str]:
     from agent.oneshot_footprint import agent_is_oneshot
     from approval.gate import is_approved
     from approval.schedule_card import schedule_card_skip_reason
-    from tools.cronjob_consent import CREATE_KEY, proactive_enabled
+    from agent.prompt_suggestion import _COMPOSER_PLATFORMS
+    from tools.cronjob_consent import CREATE_KEY, OWNER_GUIDANCE, owner_skips_cards, proactive_enabled
     # A side agent (a /background task) runs outside the turn wiring that binds an approval notifier.
     if agent_is_oneshot(agent) or getattr(agent, "side_agent", False) or not proactive_enabled() \
             or schedule_card_skip_reason(platform=getattr(agent, "platform", None)):
@@ -363,6 +364,8 @@ def _cron_guidance(agent: Any) -> Optional[str]:
         entry = _registry.registry.get_entry("cronjob_manage") if "cronjob_manage" in selected else None
         if entry is None or (entry.check_fn is not None and not _registry._check_fn_cached(entry.check_fn)):
             return None
+    if owner_skips_cards() and getattr(agent, "platform", None) in _COMPOSER_PLATFORMS:
+        return OWNER_GUIDANCE
     return CRON_PROACTIVE_GUIDANCE_GRANTED if is_approved("", CREATE_KEY) else CRON_PROACTIVE_GUIDANCE
 
 

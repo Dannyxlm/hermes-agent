@@ -125,6 +125,7 @@ def _resolve_checkpoint_base() -> Path:
 # Single shared store directory under the checkpoint base.
 _STORE_DIRNAME = "store"
 _REFS_PREFIX = "refs/hermes"
+_OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # Commit-body line carrying a snapshot's exact take time (listings read only the subject).
 TAKEN_AT_TRAILER = "Hermes-Taken-At"
 _INDEXES_DIRNAME = "indexes"
@@ -1735,7 +1736,14 @@ class CheckpointManager:
         index_file = _index_path(store, dir_hash)
         if not index_file.exists() or seed_in_progress(store, dir_hash):
             return False
-        return bool(_ref_tip(store, working_dir, _ref_name(dir_hash)))
+        ref = _ref_name(dir_hash)
+        try:
+            # Every take leaves its ref loose, so a warm edit needs no second git process; a packed one still does.
+            if _OBJECT_ID_RE.fullmatch((store / ref).read_text(encoding="ascii").strip()):
+                return True
+        except (OSError, UnicodeDecodeError):
+            pass
+        return bool(_ref_tip(store, working_dir, ref))
 
     def _check_unseeded_cap(self, store: Path, working_dir: str, dir_hash: str) -> bool:
         """Return True if allowed to proceed; False if skipped by ``max_unseeded_bytes``."""
@@ -1898,10 +1906,22 @@ class CheckpointManager:
                     return False, step_err, []
                 if step == "complete":
                     break
-        ok, err, unreadable = _stage(store, working_dir, index_file, excluded, self._exceeds_size_cap)
+        oversize: list[str] = []
+        root = _normalize_path(working_dir)
+
+        def over_cap(path: Path) -> bool:
+            if not self._exceeds_size_cap(path):
+                return False
+            oversize.append(path.relative_to(root).as_posix())
+            return True
+
+        ok, err, unreadable = _stage(store, working_dir, index_file, excluded, over_cap)
         if not ok:
             return False, err, unreadable
-        if self.max_file_size_mb > 0 and not self._drop_oversize_from_index(store, working_dir, index_file):
+        # Staging leaves an oversize path alone, so the last checkpoint's copy of it is still indexed. It judged every
+        # indexed path, so its own finds are all there is to drop; what grew since shows in ``_staged_changes``.
+        if not self._drop_oversize_from_index(
+                store, working_dir, index_file, self._still_oversize(working_dir, oversize)):
             return False, "oversize index cleanup failed", unreadable
         if use_chunked_seed:
             valid, _remaining, v_err = validate_seed_complete(
@@ -2129,82 +2149,8 @@ class CheckpointManager:
         cap = self.max_file_size_mb * 1024 * 1024
         return cap > 0 and _size_exceeds(str(path), cap)
 
-    def _stage_with_oversize_preflight(
-        self, store: Path, working_dir: str, index_file: Path,
-    ) -> tuple[bool, str, list[str]]:
-        """Stage the worktree without opening files already over the size cap.
-
-        Also returns the tracked paths left out for size: ``add -A`` keeps their old
-        entries, which the caller drops once a re-stat shows they are still over the cap.
-        """
-        add_args = _stage_all_args(store.parent, working_dir)
-        oversize_pathspec: Optional[Path] = None
-        tracked_oversize: list[str] = []
-        if self.max_file_size_mb > 0:
-            listed = self._oversize_paths_for_staging(store, working_dir, index_file)
-            if listed is None:
-                return False, "oversize preflight failed", []
-            oversize, tracked_oversize = listed
-            if oversize:
-                # git refuses command-line pathspecs beside --pathspec-from-file, so the
-                # store self-exclusion rides in the same file.
-                oversize_pathspec = self._write_oversize_pathspec(
-                    oversize + _store_pathspecs(store.parent, working_dir))
-                add_args = ["add", "-A"]
-                add_args.extend([
-                    f"--pathspec-from-file={oversize_pathspec}",
-                    "--pathspec-file-nul",
-                ])
-        try:
-            ok, _, err = _run_git(
-                add_args, store, working_dir,
-                timeout=_GIT_TIMEOUT * 2, index_file=index_file,
-            )
-            return ok, err, tracked_oversize
-        finally:
-            if oversize_pathspec is not None:
-                _unlink_quiet(oversize_pathspec)
-
-    def _oversize_paths_for_staging(
-        self, store: Path, working_dir: str, index_file: Path,
-    ) -> Optional[tuple[list[str], list[str]]]:
-        """Return (all, tracked) paths over the size cap that Git must not open for staging."""
-        ok, stdout, _ = _run_git(
-            ["ls-files", "-t", "--cached", "--others", "--exclude-standard", "-z"],
-            store, working_dir, index_file=index_file,
-        )
-        if not ok:
-            return None
-        root = str(_normalize_path(working_dir))
-        cap = self.max_file_size_mb * 1024 * 1024
-        oversize: list[str] = []
-        tracked: list[str] = []
-        # Each record is "<tag> <path>"; "?" tags an untracked path.
-        for record in stdout.split("\x00"):
-            rel = record[2:]
-            if rel and _size_exceeds(os.path.join(root, rel), cap):
-                oversize.append(rel)
-                if record[0] != "?":
-                    tracked.append(rel)
-        return oversize, tracked
-
-    @staticmethod
-    def _write_oversize_pathspec(paths: list[str]) -> Path:
-        """Write NUL-delimited literal excludes suitable for ``git add``."""
-        fd, raw_path = tempfile.mkstemp(prefix="hermes-checkpoint-", suffix=".pathspec")
-        path = Path(raw_path)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                for rel in paths:
-                    handle.write(os.fsencode(f":(exclude,top,literal){rel}"))
-                    handle.write(b"\0")
-        except Exception:
-            _unlink_quiet(path)
-            raise
-        return path
-
     def _drop_oversize_from_index(
-        self, store: Path, working_dir: str, index_file: Path, oversize: Optional[list[str]] = None,
+        self, store: Path, working_dir: str, index_file: Path, oversize: list[str],
     ) -> bool:
         """Remove ``oversize`` (paths found over ``max_file_size_mb`` on disk) from the index.
 
@@ -2214,16 +2160,6 @@ class CheckpointManager:
         drifted between the two would make a file both absent from the checkpoint and
         not recognised as capped at restore, which is precisely the deletion it prevents.
         """
-        if oversize is None:
-            if self.max_file_size_mb <= 0:
-                return True
-            ok, stdout, _ = _run_git(
-                ["ls-files", "--cached", "-z"],
-                store, working_dir, index_file=index_file,
-            )
-            if not ok:
-                return False
-            oversize = self._still_oversize(working_dir, [p for p in stdout.split("\x00") if p])
         if not oversize:
             return True
         logger.debug(

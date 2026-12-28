@@ -198,11 +198,11 @@ async def test_claimed_wake_settles_before_restart_transfers_its_epoch(monkeypat
         )
         execute, settle = authority._execute_claimed, session_settlement_recovery.settle_with_retry
 
-        async def held_execute(ref, live, row):
+        async def held_execute(ref, live, row, **kwargs):
             if stage == "claimed" and row["principal_id"].startswith("automation:"):
                 entered.set()
                 await release.wait()
-            return await execute(ref, live, row)
+            return await execute(ref, live, row, **kwargs)
 
         async def held_settle(owner, live, ref, row, *args):
             if owner is authority and stage == "settling" and row["principal_id"].startswith("automation:"):

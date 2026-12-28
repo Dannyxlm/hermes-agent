@@ -135,7 +135,7 @@ def test_storage_refusal_keeps_operation_selectable_and_detachable(
     monkeypatch.setattr(server, "_persist_branch_seed", lambda *_: None)
     monkeypatch.setattr(server, "_db_error", "temporary store unavailable")
 
-    def refuse_user_row(*_):
+    def refuse_user_row(*_, **_kw):
         raise OSError(errno.ENOSPC if code == 5070 else errno.EACCES, "injected storage failure")
 
     monkeypatch.setattr(server, "_persist_submit_user_row", refuse_user_row)

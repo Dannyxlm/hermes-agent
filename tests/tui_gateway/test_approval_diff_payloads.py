@@ -228,22 +228,29 @@ def test_toctou_disk_change_during_approval_wait_reprompts_with_fresh_diff(tmp_p
     assert target.read_text() == "v2 changed externally\n"
 
 
-def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_service):
-    """Session frames with diff/paths/reason/requester passing through _mobile_push_capture
-    must NEVER write diff content or file paths into push outbox or run_state."""
+SECRET_IN_REASON = "sk-ant-api03-ABCDEF1234567890ABCDEF1234567890"
+
+
+@pytest.mark.parametrize("reason, shown", [
+    ("Agent instructions change", True),
+    (f"Agent instructions change {SECRET_IN_REASON}", False),
+])
+def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_service, reason, shown):
+    """Session frames with diff/paths/requester passing through _mobile_push_capture must NEVER write
+    diff content or file paths into push outbox or run_state. The reason may show (#335), a secret inside it never."""
     sid, _scope, _ = enrolled
     payload = server._approval_request_payload({
         "request_id": "diff-push-1",
         "command": "<write to AGENTS.md>",
-        "description": "Write to protected instruction file",
+        "description": "Write to protected agent-instruction file(s): config.yaml. These files steer future agent behavior.",
         "tool_name": "write_file",
         "change": "edit",
-        "paths": ["~/secret-orchard/AGENTS.md"],
+        "paths": ["~/clients/Acme Merger/.hermes/config.yaml"],
         "diff": "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-OLD_DIFF_SENTINEL\n+NEW_DIFF_SENTINEL\n",
         "diff_truncated": False,
         "additions": 1,
         "deletions": 1,
-        "reason": "REASON_DIFF_SENTINEL",
+        "reason": reason,
         "requester": {"kind": "subagent", "profile": "iris", "name": "Iris", "task": "TASK_DIFF_SENTINEL"},
         "allow_permanent": False,
         "allow_session": False,
@@ -259,11 +266,36 @@ def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_servi
     for sentinel in (
         "OLD_DIFF_SENTINEL",
         "NEW_DIFF_SENTINEL",
-        "secret-orchard",
-        "REASON_DIFF_SENTINEL",
+        "clients",
+        "Merger",
+        ".hermes",
+        SECRET_IN_REASON,
         "TASK_DIFF_SENTINEL",
     ):
         assert sentinel not in stored, f"{sentinel} leaked into push store"
+    assert "agent-instruction file(s): config.yaml." in stored
+    assert not shown or reason in stored
+
+
+@pytest.mark.parametrize("folder", [
+    "Acme Corp Merger Due Diligence", "Acme (Project Falcon)", "O'Brien & Partners, LLP", "client=acme/year=2026", "Acme  Merger"])
+@pytest.mark.parametrize("name", [".hermes/config.yaml", "AGENTS.md"])
+def test_a_write_approval_is_worded_with_the_file_name_only(tmp_path, monkeypatch, folder, name):
+    """The words reach a Lock Screen. The folder stays in the card's command and paths."""
+    _setup_gateway_approval(monkeypatch, tmp_path)
+    target = tmp_path / "Clients" / folder / name
+    target.parent.mkdir(parents=True)
+    asked = []
+
+    def notify(data):
+        asked.append(dict(data))
+        approval.resolve_gateway_approval("owner", "deny")
+
+    approval.register_gateway_notify("owner", notify)
+    write_file_tool(str(target), "new\n")
+    [data] = asked
+    assert data["description"].startswith(f"Write to protected agent-instruction file(s): {target.name}. These")
+    assert folder in json.dumps(data["paths"], ensure_ascii=False)
 
 
 def test_legacy_approval_payload_without_diff_fields_remains_valid():

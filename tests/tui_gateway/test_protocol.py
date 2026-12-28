@@ -47,7 +47,9 @@ def server(tmp_path):
     import hermes_constants  # real get_process_hermes_home: a mocked one put state.db under the cwd (repo)
     with patch.dict("sys.modules", {
         "hermes_constants": MagicMock(get_hermes_home=MagicMock(return_value=tmp_path),
-                                      get_process_hermes_home=hermes_constants.get_process_hermes_home),
+                                      get_process_hermes_home=hermes_constants.get_process_hermes_home,
+                                      # MagicMock refuses to invent attributes named ``assert*``
+                                      assert_named_profile_home_live=hermes_constants.assert_named_profile_home_live),
         "hermes_cli.env_loader": MagicMock(),
         "hermes_cli.banner": MagicMock(),
         "hermes_state": MagicMock(),
@@ -83,8 +85,6 @@ def capture(server):
     buf = io.StringIO()
     server._real_stdout = buf
     return server, buf
-
-
 
 
 def test_unknown_method(server):
