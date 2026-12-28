@@ -509,7 +509,8 @@ def _skill_catalog(
         kanban_toolset_requested(),
     )
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
-    fast_meta = (tuple((tier, str(scan_dir)) for tier, scan_dir in roots), frozenset(disabled), platform)
+    fast_meta = (tuple((tier, str(scan_dir)) for tier, scan_dir in roots), frozenset(disabled), platform,
+                 skill_revocation.list_version(active_skills_dir.parent))  # a revoked skill unlists at once
     # One call reads each environment detector once, so a change mid-call cannot split equivalent gates.
     environment: dict[str, bool] = {}
     if not force_refresh and (skills := _validated_catalog(cache_key, fast_meta, environment)) is not None:
