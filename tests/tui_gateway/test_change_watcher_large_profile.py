@@ -160,3 +160,23 @@ def test_hot_appends_on_a_large_profile_never_full_refresh(large):
         payloads.append(large.notice())
     assert sum(1 for p in payloads if p is None or p["full_refresh"]) == 0
     assert {tuple(p["session_ids"]) for p in payloads} == {(f"s{MAX_TRACKED_ROWS + 499}",)}
+
+
+def test_a_write_landing_before_the_window_is_covered_by_the_notice_revision(tmp_path, monkeypatch):
+    from tui_gateway import change_notice_log
+    profile = _Profile(tmp_path, 3)
+    profile.write("UPDATE sessions SET title = 'first' WHERE id = 's1'")
+    after = profile._sig()
+    read_window, landed = change_notice_log._read_session_window, []
+
+    def window_after_a_commit(*args, **kwargs):
+        if not landed:
+            profile.write("UPDATE sessions SET title = 'last' WHERE id = 's2'")
+            landed.append(change_notice_log.read_store_revisions(profile.db)[0])
+        return read_window(*args, **kwargs)
+
+    monkeypatch.setattr(change_notice_log, "_read_session_window", window_after_a_commit)
+    notice = diff_profile_sessions("default", profile.state, after, profile.log)
+    assert notice["session_ids"] == ["s1", "s2"]
+    # Clients refuse a listing older than this, and no second notice will name s2.
+    assert notice["list_revision"] >= landed[0]

@@ -296,10 +296,8 @@ def diff_profile_sessions(
     crosses the window size, or too many rows left the window, this falls back to a full refresh.
     """
     before_fps = before.fingerprints if before is not None else None
-    revisions = (None, None, None)
     if after is not None:
-        revisions = read_store_revisions(after.db_path)
-        after.schema_cookie = revisions[2]
+        after.schema_cookie = read_store_revisions(after.db_path)[2]
     # Fingerprints of another file, or of a store restored in place, say nothing about this one.
     same_store = not _requires_full_refresh(before, after)
     journal_vouches = (
@@ -316,6 +314,8 @@ def diff_profile_sessions(
         after.fingerprints = None if window is None else window.rows
         after.revision = None if window is None else window.revision
         after.truncated = window is not None and window.overflow
+    # Read after the window: clients use these as a floor, so they must never be older than a row the notice names.
+    revisions = read_store_revisions(after.db_path) if after is not None else (None, None, None)
 
     full_refresh = {"profile": profile, "full_refresh": True, "tree_changed": True}
     if (
