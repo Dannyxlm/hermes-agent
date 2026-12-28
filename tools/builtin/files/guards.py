@@ -449,7 +449,8 @@ def _check_write_denied(filepath: str, task_id: str = "default") -> str | None:
     the host spelling cannot answer the safe-root allowlist (a host path under a Docker mount becomes
     the container path), so the writer, which has the backend's spelling, decides that one. A relative
     path stays judged here: the writer would resolve it against this process's cwd, not the backend's."""
-    judge_root = _writes_host_filesystem(task_id) or not filepath.strip().startswith(("/", "~"))
+    text = filepath.strip()  # the backend may leave ``~other/x`` unexpanded, which makes it relative too
+    judge_root = _writes_host_filesystem(task_id) or not (text == "~" or text.startswith(("/", "~/")))
     return get_write_denied_error(_resolved_or_raw(filepath, task_id), safe_root=judge_root)
 
 

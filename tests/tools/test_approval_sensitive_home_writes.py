@@ -378,7 +378,8 @@ class TestApprovalGatedPathsStayInsideSafeRoot:
         assert "credential" in (_check_write_denied(str(tmp_path / ".ssh" / "id_rsa")) or "")
         assert _check_write_denied(str(tmp_path / "host" / "new.txt")) is None
 
-    @pytest.mark.parametrize("op", ["Add File: new.txt\n+x", "Update File: old.txt\n@@\n-old\n+new", "Delete File: old.txt"])
+    @pytest.mark.parametrize("op", ["Add File: new.txt\n+x", "Update File: old.txt\n@@\n-old\n+new", "Delete File: old.txt",
+                                    "Add File: ~nosuchuser9zz/new.txt\n+x"])
     def test_relative_header_outside_the_safe_root_is_refused_on_another_backend(self, tmp_path, monkeypatch, op):
         # This process sits inside the safe root, the backend's shell does not.
         from tools.builtin.files import tool as file_tools
