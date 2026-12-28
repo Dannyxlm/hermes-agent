@@ -460,7 +460,7 @@ def test_a_thaw_that_failed_is_not_retried_at_once(frozen, monkeypatch):
 
 def test_a_busy_refreeze_passes_the_soft_bound_but_never_the_hard_ones(frozen, monkeypatch):
     def busy():
-        return mem_trim.refreeze_unfrozen_heap(require_quiet=False, allow_soft_rss_overage=True)
+        return mem_trim.refreeze_unfrozen_heap(require_quiet=False, allow_soft_overage=True)
 
     frozen.queue.note_turn_started()
     frozen.rss = BASE_KIB + mem_trim.FULL_THAW_RSS_DELTA_KIB
@@ -472,6 +472,9 @@ def test_a_busy_refreeze_passes_the_soft_bound_but_never_the_hard_ones(frozen, m
     assert not busy()
     frozen.rss = BASE_KIB
     monkeypatch.setattr(mem_trim, "_refreeze_count", mem_trim.MAX_REFREEZES_BEFORE_THAW)
+    assert not mem_trim.refreeze_unfrozen_heap(require_quiet=False)
+    assert busy() and mem_trim._full_thaw_due(), "the next gap still thaws"
+    monkeypatch.setattr(mem_trim, "_refreeze_count", mem_trim.MAX_REFREEZES_UNDER_TURNS)
     assert not busy()
 
 

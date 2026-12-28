@@ -54,6 +54,9 @@ FULL_THAW_RSS_DELTA_KIB = 512 * 1024
 # How far RSS may grow while refreezing still goes on under turns that never pause: the thaw is due from the bound
 # above, but a gateway that cannot take it yet must not go back to walking everything allocated since the freeze.
 FULL_THAW_RSS_HARD_DELTA_KIB = 1024 * 1024
+# The same for the count: about a day of turns without a 20 s pause, at the 12 to 17 refreezes an hour a busy gateway
+# makes. Counted as well as measured, because frozen garbage that was swapped out no longer shows in RSS.
+MAX_REFREEZES_UNDER_TURNS = 8 * MAX_REFREEZES_BEFORE_THAW
 # A thawing collection stops every thread for seconds on a big heap. A process whose working set simply is that much
 # larger than after its last one would otherwise pay for it at every short gap between turns.
 FULL_THAW_MIN_INTERVAL_SECONDS = 600.0
@@ -152,7 +155,7 @@ def _turn_running() -> bool:
     return QUEUE._live_turns > 0
 
 
-def refreeze_unfrozen_heap(*, require_quiet: bool = True, allow_soft_rss_overage: bool = False) -> bool:
+def refreeze_unfrozen_heap(*, require_quiet: bool = True, allow_soft_overage: bool = False) -> bool:
     """Also freeze what survived since the heap was frozen; True when it did.
 
     ``gc.freeze()`` alone only relinks the generations (about 0.003 ms whatever the heap size), so automatic full
@@ -161,15 +164,16 @@ def refreeze_unfrozen_heap(*, require_quiet: bool = True, allow_soft_rss_overage
     are not survivors. False without waiting when the heap is not frozen, a turn runs, a bound is reached or
     another thread is collecting.
 
-    ``require_quiet=False, allow_soft_rss_overage=True`` is for turns that overlap without a pause: a frozen
+    ``require_quiet=False, allow_soft_overage=True`` is for turns that overlap without a pause: a frozen
     temporary is still freed by reference counting when its turn drops it, only a cycle waits for the next thaw.
-    RSS may then reach ``FULL_THAW_RSS_HARD_DELTA_KIB``; the count bound always holds.
+    It goes on up to ``FULL_THAW_RSS_HARD_DELTA_KIB`` and ``MAX_REFREEZES_UNDER_TURNS`` while the thaw stays due.
     """
     global _refreeze_count, _last_refreeze_rss_kib
-    if not _heap_frozen or _refreeze_count >= MAX_REFREEZES_BEFORE_THAW or (require_quiet and _turn_running()):
+    max_count = MAX_REFREEZES_UNDER_TURNS if allow_soft_overage else MAX_REFREEZES_BEFORE_THAW
+    if not _heap_frozen or _refreeze_count >= max_count or (require_quiet and _turn_running()):
         return False
     rss_kib = collect_memory_snapshot()["rss_kib"]
-    bound_kib = FULL_THAW_RSS_HARD_DELTA_KIB if allow_soft_rss_overage else FULL_THAW_RSS_DELTA_KIB
+    bound_kib = FULL_THAW_RSS_HARD_DELTA_KIB if allow_soft_overage else FULL_THAW_RSS_DELTA_KIB
     if _rss_grown(rss_kib, bound_kib) or not _gc_lock.acquire(blocking=False):
         return False
     try:

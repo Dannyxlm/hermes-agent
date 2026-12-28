@@ -124,7 +124,7 @@ class GCSettings:
 
 
 def _refreeze_under_turns() -> bool:
-    return refreeze_unfrozen_heap(require_quiet=False, allow_soft_rss_overage=True)
+    return refreeze_unfrozen_heap(require_quiet=False, allow_soft_overage=True)
 
 
 def start_gc_tuning(settings: GCSettings, warmup: asyncio.Task | None = None, *,
