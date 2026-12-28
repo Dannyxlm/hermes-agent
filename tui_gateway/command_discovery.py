@@ -430,6 +430,9 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool]:
         warning = warning or f"plugin command discovery unavailable: {e}"
     revoked: dict[str, str] = {}
     try:
+        # Built only when the last palette is stale, so a skill added meanwhile must be in this one.
+        from tools.skills_tool import recheck_skills_on_disk
+        recheck_skills_on_disk()
         collision_note = _catalog_skills(cat, skills, module_loader)  # always runs: skills must list even when a loader failed
         warning = warning or collision_note
         revoked = _revoked_skill_notices({*cat.canon, *skills}, module_loader)

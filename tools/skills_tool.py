@@ -54,8 +54,16 @@ _SKILLS_CACHE: dict = {}
 _SCAN_LOCK = threading.RLock()
 _SKILLS_CACHE_TTL_SECONDS = 30.0
 _SKILLS_REVALIDATE_MIN_S = 5.0
+_recheck_after = float("-inf")  # catalogs checked against the disk before this are checked again
 # Deepest directory the signature descends to below a root (a skill sits at <cat>/<sub>/<skill>/).
 _SIGNATURE_MAX_DEPTH = 12
+
+
+def recheck_skills_on_disk() -> None:
+    """The next catalog read compares the skill folders with the disk instead of trusting a check of the last
+    seconds. For a caller that knows or must rule out a change; parsed files are kept, so it costs one walk."""
+    global _recheck_after
+    _recheck_after = time.monotonic()
 
 
 def clear_skills_cache() -> None:
@@ -530,6 +538,7 @@ def _validated_catalog(cache_key, fast_meta, environment: dict[str, bool]) -> Op
     cached = _SKILLS_CACHE.get(cache_key)
     if (cached is not None and cached[4] == fast_meta
             and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS
+            and cached[5] > _recheck_after
             and (now - cached[5]) < min(_SKILLS_REVALIDATE_MIN_S, _SKILLS_CACHE_TTL_SECONDS)
             and all(skill_matches_environment({"environments": [tag]}, environment) == active for tag, active in cached[3])):
         return [dict(s) for s in cached[2]]
