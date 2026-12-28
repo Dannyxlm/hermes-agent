@@ -32,7 +32,6 @@ from tools.builtin.files.tool import patch_tool, write_file_tool
 from tui_gateway import server, server_requests as sr
 from tui_gateway.contracts.server_requests import ApprovalRequestParams
 from tui_gateway.human_input import safe_params
-from tui_gateway.mobile_push_attention import _approval_text
 
 
 def _setup_gateway_approval(monkeypatch, tmp_path, *, frames=None):
@@ -243,8 +242,7 @@ def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_servi
     payload = server._approval_request_payload({
         "request_id": "diff-push-1",
         "command": "<write to AGENTS.md>",
-        "description": "Write to protected agent-instruction file(s): ~/clients/Acme Merger/.hermes/config.yaml. "
-                       "These files steer future agent behavior.",  # guards.py names the full path
+        "description": "Write to protected agent-instruction file(s): config.yaml. These files steer future agent behavior.",
         "tool_name": "write_file",
         "change": "edit",
         "paths": ["~/clients/Acme Merger/.hermes/config.yaml"],
@@ -277,6 +275,27 @@ def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_servi
         assert sentinel not in stored, f"{sentinel} leaked into push store"
     assert "agent-instruction file(s): config.yaml." in stored
     assert not shown or reason in stored
+
+
+@pytest.mark.parametrize("folder", [
+    "Acme Corp Merger Due Diligence", "Acme (Project Falcon)", "O'Brien & Partners, LLP", "client=acme/year=2026", "Acme  Merger"])
+@pytest.mark.parametrize("name", [".hermes/config.yaml", "AGENTS.md"])
+def test_a_write_approval_is_worded_with_the_file_name_only(tmp_path, monkeypatch, folder, name):
+    """The words reach a Lock Screen. The folder stays in the card's command and paths."""
+    _setup_gateway_approval(monkeypatch, tmp_path)
+    target = tmp_path / "Clients" / folder / name
+    target.parent.mkdir(parents=True)
+    asked = []
+
+    def notify(data):
+        asked.append(dict(data))
+        approval.resolve_gateway_approval("owner", "deny")
+
+    approval.register_gateway_notify("owner", notify)
+    write_file_tool(str(target), "new\n")
+    [data] = asked
+    assert data["description"].startswith(f"Write to protected agent-instruction file(s): {target.name}. These")
+    assert folder in json.dumps(data["paths"], ensure_ascii=False)
 
 
 def test_legacy_approval_payload_without_diff_fields_remains_valid():
@@ -415,13 +434,3 @@ def test_a_crlf_key_block_shows_no_key_line_in_any_pass(before_eol, after_eol):
             assert shown is formatted or "SYNTHETICKEYLINE" not in shown["diff"]
             sanitize_approval_diff_fields(shown)
             assert "SYNTHETICKEYLINE" not in shown["diff"]
-
-
-@pytest.mark.parametrize("text, shown", [
-    ("Write to SSH client config file(s): ~/.ssh/config. It can", "Write to SSH client config file(s): config. It can"),
-    ("edit src/app.py, clients/acme/notes and /Users/d/My Docs/plan.md", "edit app.py, notes and plan.md"),
-    (r"open C:\Users\d\plan.txt now", "open plan.txt now"),
-    ("read and/or write, 24/7", "read and/or write, 24/7"),
-])
-def test_an_approval_alert_names_files_without_their_folders(text, shown):
-    assert _approval_text({}, text, 240) == shown
