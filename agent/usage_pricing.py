@@ -597,10 +597,22 @@ def _normalize_anthropic_model_name(model: str) -> str:
 _MODEL_NORMALIZERS = {"anthropic": _normalize_anthropic_model_name, "bedrock": _normalize_bedrock_model_name}
 
 
+def gemini_flash_intro_ended() -> bool:
+    """Gemini 3.7/3.8 Flash introductory rates run through December 31, 2026, Pacific time."""
+    return _UTC_NOW() >= datetime(2027, 1, 1, 8, tzinfo=UTC)
+
+
+_GEMINI_FLASH_INTRO_ENTRY = _OFFICIAL_DOCS_PRICING[("google", "gemini-3.8-flash")]
+_GEMINI_FLASH_STANDARD_ENTRY = _snap("1.50", "7.50", "0.15", version="google-pricing-2027-01-01",
+                                     url=_GEMINI_FLASH_INTRO_ENTRY.source_url)
+
+
 def _lookup_official_docs_pricing(route: BillingRoute) -> Optional[PricingEntry]:
     model = route.model.lower()
     entry = _OFFICIAL_DOCS_PRICING.get((route.provider, model))
     if entry:
+        if entry is _GEMINI_FLASH_INTRO_ENTRY and gemini_flash_intro_ended():
+            return _GEMINI_FLASH_STANDARD_ENTRY
         return entry
     normalize = _MODEL_NORMALIZERS.get(route.provider)
     normalized = normalize(model) if normalize else model
