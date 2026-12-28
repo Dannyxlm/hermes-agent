@@ -12,7 +12,7 @@ import platform
 import sys
 from pathlib import Path
 
-from hermes_constants import profile_layout_root
+from hermes_constants import get_default_hermes_root, profile_layout_root
 from terminal_backends.local_env_policy import _ACTIVE_VENV_MARKER_VARS
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -161,3 +161,17 @@ def _strip_hermes_owned_pythonpath(env: dict) -> None:
         env.pop("PYTHONPATH", None)
     if stripped:
         logger.debug("Stripped Hermes-owned entries from PYTHONPATH: %s", stripped)
+
+
+def strip_hermes_pycache_prefix(env: dict) -> None:
+    """Keep the launcher's bytecode folder out of commands the agent runs. While
+    ``PYTHONPYCACHEPREFIX`` is set, Python ignores every ``__pycache__`` beside its source, so a
+    leaked prefix makes unrelated interpreters recompile their standard library and packages: on
+    every start when ``PYTHONDONTWRITEBYTECODE`` is set too, else into Hermes's own folder. Only the
+    prefix this process runs with, and only where a launcher puts one (under the Hermes root, or a
+    ``hermes-pycache`` folder), is ours; a user's own prefix stays."""
+    prefix = env.get("PYTHONPYCACHEPREFIX")
+    if not prefix or prefix != sys.pycache_prefix:
+        return
+    if Path(prefix).name == "hermes-pycache" or Path(prefix).is_relative_to(get_default_hermes_root()):
+        del env["PYTHONPYCACHEPREFIX"]
