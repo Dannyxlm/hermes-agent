@@ -90,7 +90,7 @@ class _CatchUpPending(AuthorityRefusal):
 
 def _is_archived_completed_cron(authority, sid) -> bool:
     """True when *sid* is a conclusively archived completed cron session with zero pending work
-    and no local receipt (excluded before receipt lookup so it never emits storage_unavailable)."""
+    and no local receipt (``not_found``, never a logged ``storage_unavailable``)."""
     checker = getattr(authority_persistence(authority).bindings, 'is_archived_completed_cron_session', None)
     return callable(checker) and checker(sid) is True
 
@@ -231,8 +231,6 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     Startup uses ``catch_up=False``: any intervening compression is handed back to the
     coordinator, never adopted as an untracked write merely because this is a worker.
     """
-    if _is_archived_completed_cron(authority, sid):
-        raise AuthorityRefusal('not_found')
     from gateway.session_policy import restore_policy
     try:
         # The catch-up writes, so the receipt as stored must already be this owner's (#140060).
@@ -249,6 +247,10 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     except _CatchUpPending:
         raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        # Asked only of a refused receipt: a servable one is never such a row, and every turn's claim
+        # restores here on the loop.
+        if _is_archived_completed_cron(authority, sid):
+            raise AuthorityRefusal('not_found') from exc
         # The client only sees the bounded code: gateway.log names the check that refused (#140099).
         logging.getLogger(__name__).warning('Local session %s receipt refused: %s', sid, _refused_check(exc))
         if isinstance(exc, AuthorityRefusal):
@@ -593,8 +595,6 @@ def restore_completion_route(runner, session_key):
     if authority is None or parsed.get('platform') != Platform.LOCAL.value or parsed['chat_id'] in authority.sessions:
         return
     with contextlib.suppress(AuthorityRefusal):
-        if _is_archived_completed_cron(authority, parsed['chat_id']):
-            return
         restore_local_session(authority, parsed['chat_id'])
 
 

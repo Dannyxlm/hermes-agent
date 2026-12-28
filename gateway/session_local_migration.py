@@ -5,8 +5,10 @@ native control ticket, or the owner signed in to the Webapp: gateway.owner_ident
 The historical ID becomes the stable logical owner without copying its messages.
 Compression and reset may later advance the physical target, never FIFO identity.
 """
+import asyncio
 from dataclasses import asdict, replace
 from datetime import datetime
+from functools import partial
 import json
 import logging
 from pathlib import Path
@@ -70,6 +72,11 @@ def legacy_row(row):
 
 def resolve_local_target(authority, actor, sid):
     """Resolve physical history IDs without silently adopting canonical corruption."""
+    return _open_target(authority, actor, *_stored_target(authority, sid))
+
+
+def _stored_target(authority, sid):
+    """``(row, bound)`` of physical *sid*: storage reads only, so a worker may call it."""
     store = authority_persistence(authority)
     row = store.sessions.get(sid)
     if row is None:
@@ -79,6 +86,11 @@ def resolve_local_target(authority, actor, sid):
     # A copied chat_id is not evidence that this row belongs to the owner's lineage.
     if bound and row.chat_id and marks.lineage_owner != row.chat_id:
         raise AuthorityRefusal('storage_unavailable')
+    return row, bound
+
+
+def _open_target(authority, actor, row, bound):
+    """The ref a stored target names, authorized and mounted now; a mount publishes the live entry."""
     if bound or str(row.chat_id or '').startswith('local-'):
         ref = SessionRef(authority.profile_id, row.chat_id)
         authority.authorize(actor, ref, 'session:read')
@@ -87,7 +99,7 @@ def resolve_local_target(authority, actor, sid):
     return adopt_legacy_session(authority, actor, row)
 
 
-def local_segment_owner(authority, actor, ref):
+async def local_segment_owner(authority, actor, ref):
     """The logical owner ref of a physical local segment *ref*, or *ref* unchanged.
 
     A session list or history picker can hand a client the physical id of a compression or reset
@@ -95,26 +107,39 @@ def local_segment_owner(authority, actor, ref):
     segment id resolves the owner first (the mapping ``session.resume`` applies) instead of
     restoring the segment. Reads only: an unbound legacy row that is not a ``local-`` session stays
     *ref* and is never adopted. A row outside the owner's receipt lineage is still refused by name
-    (``storage_unavailable``) inside :func:`resolve_local_target`.
+    (``storage_unavailable``), as :func:`resolve_local_target` refuses it.
+
+    The rows are read in a worker. The owner is authorized and mounted back on the loop, which alone
+    changes ``authority.sessions``, and is judged as it is then: one retired during the read is mounted
+    again, one deleted during it is ``not_found``. Callers authorize the returned ref after this await.
     """
+    stored = await asyncio.to_thread(_stored_segment, authority, ref)
+    if stored is None:
+        return ref
+    owner = SessionRef(authority.profile_id, stored[0].chat_id)
+    return authority.unless_deleted(owner, partial(_open_target, authority, actor, *stored))
+
+
+def _stored_segment(authority, ref):
+    """``_stored_target`` of the segment *ref* names, or None when *ref* is to be read as it is."""
     from gateway.config import Platform
     from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
     store = authority_persistence(authority)
     sid = store.lineage.tip(ref.session_id)
     row = store.sessions.get(sid)
     if row is None:
-        return ref
+        return None
     chat_id = str(row.chat_id or '')
     if not (row.source in LEGACY_LOCAL_SOURCES | {Platform.LOCAL.value} or chat_id.startswith('local-')):
-        return ref
+        return None
     if chat_id and ref.session_id == chat_id:
         # The caller already names the owner: a compression tip outside its receipt's lineage is still
         # the read's own business (``transcript_target``/``_context_id``), as before this mapping.
-        return ref
-    marks = store.bindings.binding_marks(row.chat_id or sid, lineage_of=sid if row.chat_id else None)
-    if not (marks.policy or marks.legacy or chat_id.startswith('local-')):
-        return ref  # an unbound legacy row: read paths never adopt it
-    return resolve_local_target(authority, actor, sid)
+        return None
+    row, bound = _stored_target(authority, sid)
+    if not (bound or str(row.chat_id or '').startswith('local-')):
+        return None  # an unbound legacy row: read paths never adopt it
+    return row, bound
 
 
 def _adoptable_cwd(row, value):

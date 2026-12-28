@@ -409,7 +409,10 @@ def test_session_account_usage_callable_is_opaque_and_never_ambient(monkeypatch,
 
     _register_profile(monkeypatch, Owner())
     # A bare stand-in authority has no store: the segment-to-owner mapping is not under test here.
-    monkeypatch.setattr("gateway.session_local_migration.local_segment_owner", lambda authority, actor, ref: ref)
+    async def same_ref(authority, actor, ref):
+        return ref
+
+    monkeypatch.setattr("gateway.session_local_migration.local_segment_owner", same_ref)
     agent = SimpleNamespace(provider=provider, base_url="https://offline.invalid/v1", api_key=key)
     connection = SimpleNamespace(actor=None, authority=SimpleNamespace(resolve=AsyncMock(), agent=lambda ref: agent))
     before = dict(cache._snapshots)

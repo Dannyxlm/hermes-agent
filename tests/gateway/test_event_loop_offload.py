@@ -109,7 +109,7 @@ async def _hygiene_settings(runner, monkeypatch):
 
 async def _hygiene_run(runner, monkeypatch):
     async def settings(source, session_key):
-        return SimpleNamespace(compression_enabled=True, hard_msg_limit=5000, data={})
+        return SimpleNamespace(compression_enabled=True, hard_msg_limit=5000, data={}, model='primary-model')
 
     async def plan(*args):
         return SimpleNamespace(needs_compress=True)
@@ -122,7 +122,7 @@ async def _hygiene_run(runner, monkeypatch):
     monkeypatch.setattr(runner, '_hmwa_hygiene_detached_attempt', compress, raising=False)
     monkeypatch.setattr(runner, '_event_thread_metadata', lambda event, source: None, raising=False)
     history = [{'role': 'user', 'content': 'x'}] * 4
-    await runner._hmwa_run_session_hygiene(None, SOURCE, SimpleNamespace(session_id='s'), 'key', history, 'q', 1)
+    await runner._hmwa_run_session_hygiene(SimpleNamespace(), SOURCE, SimpleNamespace(session_id='s'), 'key', history, 'q', 1)
     assert compressed == [('backup-model', 'openrouter')]
 
 
@@ -561,6 +561,19 @@ async def test_resolve_and_stats_read_storage_off_the_loop(titled, loop_reads):
     assert with_agent == usage_stats(agent) | {'compression_count': 0}
     assert without == usage_stats(None) | {'compression_count': 0}
     assert stored_warm_until(authority, ref) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('method', ['session.info', 'session.stats', 'session.account_usage', 'session.transcript',
+                                    'session.history', 'session.save', 'session.export',
+                                    'session.context_breakdown', 'rollback.list'])
+async def test_a_session_read_maps_its_segment_to_the_owner_off_the_loop(titled, loop_reads, method):
+    from hermes_state_loop_guard import clear
+    conn, _, sid = titled
+    clear()
+    reply = await conn.dispatch({'id': 1, 'method': method, 'params': {'session_id': sid}})
+    assert 'result' in reply, reply
+    assert not [site for site in loop_reads() if 'session_local_migration.py' in site[0]]
 
 
 @pytest.mark.asyncio
