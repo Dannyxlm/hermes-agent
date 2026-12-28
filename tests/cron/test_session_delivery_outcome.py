@@ -120,7 +120,8 @@ def test_other_pending_targets_and_errors_survive(owner_home, native_owner, scri
     saved = jobs.get_job(job_id)
     queue = saved["last_delivery_queued"]
     queue["bot-chat:other"] = {"status": "queued", "delivery_id": "b" * 64}
-    jobs.update_job(job_id, {"last_delivery_queued": queue, "last_delivery_error": "other transport refused"})
+    jobs.update_job(job_id, {"last_delivery_queued": queue, "last_status": "delivery_failed",
+                             "last_delivery_error": "other transport refused"})
     native_owner.status, native_owner.outcome = "terminal", first_outcome
     pending.drain_pending(key)
     saved = jobs.get_job(job_id)
