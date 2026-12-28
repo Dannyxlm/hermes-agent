@@ -286,7 +286,7 @@ _overlay_lock = threading.Lock()
 _overlay_cache: dict[str, tuple[float, Optional[tuple[int, int]], dict[str, dict[str, RateCard]]]] = {}
 
 
-def _in_force(card: Optional[RateCard]) -> Optional[RateCard]:
+def _in_force(card: RateCard) -> RateCard:
     """The card that applies today: an introductory Gemini Flash card gives way when its window ends."""
     if any(card is intro for intro in _GEMINI_FLASH_INTRO_CARDS) and gemini_flash_intro_ended():
         return _GEMINI_FLASH_STANDARD
@@ -533,7 +533,7 @@ def _lookup_openrouter(model: str) -> Optional[RateCard]:
 
 def _api_value_rate_card(model: str, *, provider: str) -> tuple[str, Optional[RateCard], Optional[str]]:
     name, card, source = _find_rate_card(model, provider=provider)
-    return name, _in_force(card), source
+    return name, _in_force(card) if card is not None else None, source
 
 
 def _find_rate_card(model: str, *, provider: str) -> tuple[str, Optional[RateCard], Optional[str]]:
