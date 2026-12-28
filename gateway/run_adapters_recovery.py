@@ -24,6 +24,7 @@ from gateway.config import Platform
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
 from gateway.restart import is_foreign_startup_conflict
+from gateway.run_common import startup_should_abort
 from gateway.run_shutdown import _log_suppressed
 
 logger = logging.getLogger("gateway.run")
@@ -581,6 +582,11 @@ class GatewaySecondaryReconnectMixin:
             await asyncio.sleep(0.2)
         return True
 
+    def _teardown_began(self) -> bool:
+        """The gateway is going down for good. False for a restart that can still be cancelled: a platform
+        given up for that one would stay missing."""
+        return startup_should_abort(self) and not self._only_a_restart_is_pending()
+
     def _only_a_restart_is_pending(self) -> bool:
         """``startup_should_abort`` holds only because of a pending, still-cancellable restart."""
         shutdown = getattr(self, "_shutdown_event", None)
@@ -935,7 +941,10 @@ class GatewaySecondaryReconnectMixin:
     ) -> Optional[BasePlatformAdapter]:
         """``_create_adapter`` for async callers: a registered platform's dependency probe + lazy
         install runs in the executor first, and the create that follows never re-runs the installer
-        on the loop (#125607). *deps_verdicts*: verdicts the caller already has for this build."""
+        on the loop (#125607). *deps_verdicts*: verdicts the caller already has for this build.
+        None once a teardown began: the worker pool is closing."""
+        if self._teardown_began():
+            return None
         return (await self._create_adapter_off_loop_probed(platform, config, deps_verdicts=deps_verdicts))[0]
 
     async def _create_adapter_off_loop_probed(
