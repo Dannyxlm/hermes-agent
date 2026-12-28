@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 _PROMOTE_AFTER = 2
 _MAX_TRACKED = 512
+_MAX_NAMED_JOBS = 3
 # session id -> (total_output_chars at the last wait/poll, consecutive unchanged count)
 _state: dict[str, tuple[int, int]] = {}
 _state_lock = threading.Lock()
@@ -126,6 +127,34 @@ def foreground_wait_can_be_handed_off() -> bool:
             or is_truthy_value(get_session_env("HERMES_CRON_SESSION", ""))):
         return False
     return has_interactive_surface() and session_accepts_notify() and _can_deliver_completion() and _enabled()
+
+
+def running_jobs_advice(task_id: str | None) -> str:
+    """For a refused foreground sleep: the caller's running background jobs and what replaces guessing when they
+    end, or "" when it has none. A subagent sees only its own jobs, not those of the chat it works for."""
+    from agent.delegation_context import is_delegated_child_process_context  # health: allow PLC0415 -- lazy: process_manage stays import-light
+    from agent.redact import redact_sensitive_text  # health: allow PLC0415 -- lazy: process_manage stays import-light
+    from terminal_backends.process_registry import process_registry  # health: allow PLC0415 -- lazy: process_manage stays import-light
+    from tools.process_registry_access import caller_session_key  # health: allow PLC0415 -- lazy: process_manage stays import-light
+    session_key = "" if is_delegated_child_process_context() else caller_session_key()
+    if not (task_id or session_key):
+        return ""  # an unscoped listing would name other conversations' processes
+    jobs = [job for job in process_registry.list_sessions(task_id=task_id, session_key=session_key or None)
+            if job["status"] == "running"]
+    if not jobs:
+        return ""
+    can_deliver = _can_deliver_completion()
+    named, silent = [], []
+    for job in sorted(jobs, key=lambda job: job["uptime_seconds"])[:_MAX_NAMED_JOBS]:
+        sid = job["session_id"]
+        session = process_registry.get(sid)
+        notifies = bool(can_deliver and job.get("notify_on_complete") and session and _caller_receives_completion(session))
+        preview = " ".join(redact_sensitive_text(job["command"], code_file=True).split())[:80]
+        named.append(f"{sid} [{preview}]" + (" (its exit already brings you back: just end your turn)" if notifies else ""))
+        if not notifies:
+            silent.append(sid)
+    call = (f' process_manage(action="wait", session_id="{silent[0]}") returns the moment that one exits.' if silent else "")
+    return f"Already running in the background: {'; '.join(named)}. If you are waiting for one of these, do not sleep.{call} "
 
 
 def finite_turn_delivers_completions() -> bool:
