@@ -446,7 +446,7 @@ def test_only_idle_clients_are_told_to_reconnect_and_not_all_at_once():
     rng = random.Random(7)
     advisories = [detach.jittered_handoff_advisory(active_turns=0, min_ms=100, max_ms=900, rng=rng) for _ in range(50)]
     assert {(a["method"], a["params"]["type"]) for a in advisories} == {("event", "runtime.handoff")}
-    delays = {a["params"]["reconnect_delay_ms"] for a in advisories}
+    delays = {a["params"]["payload"]["reconnect_delay_ms"] for a in advisories}
     assert len(delays) > 25 and min(delays) >= 100 and max(delays) <= 900
     with pytest.raises(ValueError):
         detach.jittered_handoff_advisory(active_turns=0, min_ms=10, max_ms=1)
