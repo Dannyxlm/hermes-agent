@@ -123,8 +123,9 @@ def test_rpc_scope_reaches_llm_oneshot_and_model_options(two_homes, monkeypatch)
         seen["oneshot_home"] = Path(get_hermes_home())
         return "t"
 
+    from hermes_cli.inventory import ConfigContext
     monkeypatch.setattr("agent.oneshot.run_oneshot", fake_oneshot)
-    monkeypatch.setattr(server, "_model_picker_context", lambda agent: object())
+    monkeypatch.setattr(server, "_model_picker_context", lambda agent: ConfigContext("", "", "", {}, []))
 
     def build_payload(ctx, **kwargs):
         from hermes_constants import get_hermes_home
