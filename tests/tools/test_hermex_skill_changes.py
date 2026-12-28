@@ -128,6 +128,24 @@ def test_successful_batch_is_one_committed_change_per_skill(change_home):
     assert "Before." in (change_home / "skills/proof/SKILL.md").read_text()
 
 
+@pytest.mark.parametrize("later_name", ["renamed", "proof"])  # the name the batch gave it, or its folder
+def test_undoing_a_batch_that_renamed_a_skill_restores_it(change_home, later_name):
+    from tools.skill_manager_tool import skill_manage
+    folder = change_home / "skills/proof"
+    assert mutate(action="create", content="---\nname: shown\ndescription: Use for proof.\n---\nBefore.\n")["success"]
+    assert mutate(action="write_file", file_path="references/note.md", file_content="untouched")["success"]
+    original = {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+    initial = {item["change_id"] for item in result("skills.changes.list", session_id="chat")["items"]}
+    done = json.loads(skill_manage(action="", name="", session_id="chat", operations=[
+        {"action": "patch", "name": "shown", "old_string": "name: shown", "new_string": "name: renamed"},
+        {"action": "write_file", "name": later_name, "file_path": "references/new.md", "file_content": "new"},
+    ]))
+    assert done["success"] is True, done
+    item, = (i for i in result("skills.changes.list", session_id="chat")["items"] if i["change_id"] not in initial)
+    decide(item)
+    assert {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()} == original
+
+
 def test_missing_blob_and_symlink_refuse_without_write(change_home):
     from tools import skill_ledger
     item = make_change()
