@@ -228,9 +228,16 @@ def test_toctou_disk_change_during_approval_wait_reprompts_with_fresh_diff(tmp_p
     assert target.read_text() == "v2 changed externally\n"
 
 
-def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_service):
-    """Session frames with diff/paths/reason/requester passing through _mobile_push_capture
-    must NEVER write diff content or file paths into push outbox or run_state."""
+SECRET_IN_REASON = "sk-ant-api03-ABCDEF1234567890ABCDEF1234567890"
+
+
+@pytest.mark.parametrize("reason, shown", [
+    ("Agent instructions change", True),
+    (f"Agent instructions change {SECRET_IN_REASON}", False),
+])
+def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_service, reason, shown):
+    """Session frames with diff/paths/requester passing through _mobile_push_capture must NEVER write
+    diff content or file paths into push outbox or run_state. The reason may show (#335), a secret inside it never."""
     sid, _scope, _ = enrolled
     payload = server._approval_request_payload({
         "request_id": "diff-push-1",
@@ -243,7 +250,7 @@ def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_servi
         "diff_truncated": False,
         "additions": 1,
         "deletions": 1,
-        "reason": "REASON_DIFF_SENTINEL",
+        "reason": reason,
         "requester": {"kind": "subagent", "profile": "iris", "name": "Iris", "task": "TASK_DIFF_SENTINEL"},
         "allow_permanent": False,
         "allow_session": False,
@@ -260,10 +267,11 @@ def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_servi
         "OLD_DIFF_SENTINEL",
         "NEW_DIFF_SENTINEL",
         "secret-orchard",
-        "REASON_DIFF_SENTINEL",
+        SECRET_IN_REASON,
         "TASK_DIFF_SENTINEL",
     ):
         assert sentinel not in stored, f"{sentinel} leaked into push store"
+    assert not shown or reason in stored
 
 
 def test_legacy_approval_payload_without_diff_fields_remains_valid():
