@@ -222,7 +222,8 @@ async def stop_turn(authority, actor, ref, generation, on_stopped=None):
     """A Stop of the exact claim *generation* (``SessionAuthority.interrupt``): the handle as the Stop found it.
     A caller cancelled mid-Stop still has it applied, and its queue hold armed."""
     authority.authorize(actor, ref, 'session:control')
-    task = asyncio.create_task(_stop_turn(authority, actor, ref, generation, on_stopped))
+    live = authority.sessions[ref.session_id]  # read with the check: a retirement can land before the task starts
+    task = asyncio.create_task(_stop_turn(authority, actor, ref, live, generation, on_stopped))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -230,11 +231,11 @@ async def stop_turn(authority, actor, ref, generation, on_stopped=None):
         raise
 
 
-async def _stop_turn(authority, actor, ref, generation, on_stopped):
+async def _stop_turn(authority, actor, ref, live, generation, on_stopped):
     """Decide on the owner loop, without ``claim_gate``: a claim's preflight or a compression holds that gate for
     as long as it takes, and a Stop waiting behind it would find its generation gone. The agent call can block, so
     it runs in a worker."""
-    live, sid = authority.sessions[ref.session_id], ref.session_id
+    sid = ref.session_id
 
     def apply(handle):
         _still_live(authority, actor, ref, live)
@@ -282,15 +283,17 @@ async def _stop_turn(authority, actor, ref, generation, on_stopped):
 
 
 def _deliver_stop(authority, ref, live, generation, agent, parent):
-    """Hard-cancel the turn a Stop named (aborts compression too). A successor that adopted the agent since the
-    decision is never hit; one adopting later waits on ``control_handoff`` and clears this Stop, whose latch is
-    therefore written again here."""
+    """Hard-cancel the turn a Stop named (aborts compression too). A successor claimed since the decision, which
+    may already prepare on the same cached agent, is never hit; one claimed later clears this Stop when it adopts
+    (it waits on ``control_handoff``), so the latch is written again here."""
     from agent.interrupt_compat import request_children_hard_interrupt, request_hard_interrupt, stamp_stop
     with live.control_handoff:
         with live.event_stream.lock:
             adopted_generation = authority.adopted.get(ref.session_id, (None, None))[0]
             if adopted_generation is not None and adopted_generation > generation:
                 return
+            if live.event_stream.execution.get('execution_generation', generation) != generation:
+                agent = None
             if agent is not None:
                 authority.delivered_stops[ref.session_id] = generation
         if agent is not None:

@@ -106,3 +106,24 @@ async def test_a_stop_fired_at_adoption_does_not_cancel_the_next_turn(tmp_path, 
         assert agent.interrupted and not authority.pending_stops
         authority.adopt_agent('s', 2, agent)
         assert not agent.interrupted
+
+
+@pytest.mark.asyncio
+async def test_a_stop_delivered_late_does_not_cancel_a_turn_still_preparing(tmp_path, monkeypatch):
+    """The Stop was decided for turn 1, but its delivery runs once turn 2 is claimed and not adopted yet."""
+    from gateway.session_thread_controls import _deliver_stop
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    agent = Agent()
+    with db:
+        await _submit(authority, 'first')
+        live = authority.sessions['s']
+        await asyncio.wait_for(live.task, 5)
+        authority.adopted['s'] = (1, agent)
+        live.event_stream.execution = {'execution_generation': 1}
+        _deliver_stop(authority, REF, live, 1, agent, None)
+        assert agent.interrupted, 'the turn the Stop named is reached'
+        agent.clear_interrupt()
+        live.event_stream.execution = {'execution_generation': 2}
+        _deliver_stop(authority, REF, live, 1, agent, None)
+        assert not agent.interrupted, 'the next turn is already preparing on this agent'
