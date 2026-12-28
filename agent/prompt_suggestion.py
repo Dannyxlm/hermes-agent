@@ -576,6 +576,16 @@ def _ineligible_turn(agent: Any) -> bool:
     return False
 
 
+def typed_by_viewer(agent: Any) -> bool:
+    """Whether a person typed this turn's message into their own app, Desktop or terminal chat, by positive proof from
+    admission: this turn's binding, or the mark the legacy server sets on the agent. No proof is no, the in-process
+    CLI included; so are messaging chats, bot-authored input, automations, voice, finite, helper and forked turns."""
+    if agent is None or _ineligible_turn(agent) or getattr(agent, "_turn_author", None):
+        return False
+    admitted = _interactive_admission_var.get()
+    return admitted is True or (admitted is None and getattr(agent, _INTERACTIVE_ADMITTED_ATTR, None) is True)
+
+
 def score_previous_offer(agent: Any, messages: list[dict[str, Any]]) -> None:
     """Settle any published suggestion from the prior turn against this turn's user message."""
     if _ineligible_turn(agent):
