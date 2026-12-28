@@ -1258,14 +1258,14 @@ def project_for_path(
     return get_project(conn, pid, profile=profile) if pid else None
 
 
-def _read_project_status(path: Path, cwd: str) -> dict | None:
+def _read_project_status(path: Path, cwd: str, profile: str) -> dict | None:
     with connect_readonly_closing(path) as conn:
         if conn is None:
             return None
         try:
             # Folder selection and project metadata must come from one snapshot.
             conn.execute("BEGIN")
-            project = project_for_path(conn, cwd)
+            project = project_for_path(conn, cwd, profile=profile)
         except sqlite3.OperationalError as exc:
             if "no such table" in str(exc).lower():
                 return None
@@ -1275,8 +1275,8 @@ def _read_project_status(path: Path, cwd: str) -> dict | None:
 
 
 @functools.lru_cache(maxsize=128)
-def _cached_project_status(path: Path, cwd: str, _version: tuple) -> dict | None:
-    return _read_project_status(path, cwd)
+def _cached_project_status(path: Path, cwd: str, profile: str, _version: tuple) -> dict | None:
+    return _read_project_status(path, cwd, profile)
 
 
 def project_status_for_cwd(cwd: str) -> dict | None:
@@ -1284,16 +1284,17 @@ def project_status_for_cwd(cwd: str) -> dict | None:
 
     The probe generation, file identity and data_version cover replacement and WAL-only
     commits. A racing commit invalidates the key on the next read. Never cache failures.
+    Profiles share the store but not its projects, so the profile is part of the key.
     """
     if not str(cwd or "").strip():
         return None
     from hermes_cli.sqlite_safe_read import sqlite_data_version_token
     path = projects_db_path().resolve()
-    target = _normalize_path(cwd)
+    target, profile = _normalize_path(cwd), current_profile()
     version = sqlite_data_version_token(path)
     if version is None:
-        return _read_project_status(path, target)
-    status = _cached_project_status(path, target, version)
+        return _read_project_status(path, target, profile)
+    status = _cached_project_status(path, target, profile, version)
     return status.copy() if status is not None else None
 
 

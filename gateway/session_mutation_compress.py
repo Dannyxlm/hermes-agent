@@ -106,7 +106,8 @@ async def prepare_compress(authority, live, payload, prepared):
                 api_mode=runtime.get('api_mode') or '', quiet_mode=True, abort_on_summary_failure=True,
                 protect_first_n=options.get('protect_first_n', 3), protect_last_n=options.get('protect_last_n', 20),
                 min_tail_user_messages=max(1, _parse_config_int(options.get('min_tail_user_messages', 1), 1)),
-                custom_providers=config.get('custom_providers'))
+                custom_providers=config.get('custom_providers'),
+                summary_input_max_chars=options.get('summary_input_max_chars'))
             _adopt_resident_prepared_summary(resident, compressor, snapshot['target'])
             # ``here N`` (a kept tail) asks for its own summary; a plain /compress splices the prepared one.
             compressed = compressor.compress(json.loads(json.dumps(head)), force=True, fresh_summary=bool(tail),

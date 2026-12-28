@@ -159,7 +159,7 @@ def test_real_approval_producer_through_rest_receipt(host, monkeypatch, hosted):
     if hosted:
         from hermes_cli import web_server_dashboard as dashboard
         monkeypatch.setattr(dashboard, '_hosted_plugin_for_request', lambda name: (object(), '/fixture', '/fixture/api.py'))
-        dashboard._mount_hosted_plugin_api(app, {'name': 'cloudseed_mobile'}, 'api.py')
+        dashboard._mount_hosted_plugin_api(app, {'name': 'cloudseed_mobile', '_dir': '/fixture'}, 'api.py')
     else:
         app.include_router(api.router, prefix='/api/plugins/cloudseed_mobile')
     app.dependency_overrides[api.owner] = lambda: 'owner'

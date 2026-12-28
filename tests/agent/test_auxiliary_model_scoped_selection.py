@@ -59,7 +59,7 @@ def test_auxiliary_resolves_only_the_requested_model(auth_store, task, provider,
 def test_model_less_selection_ignores_only_model_benches(auth_store, monkeypatch):
     pool = load_pool("openai-codex")
     assert pool.select() is not None
-    monkeypatch.setattr(type(pool), "_codex_quota_restored_upstream", lambda self, entry: False)
+    monkeypatch.setattr(type(pool), "_codex_quota_restored_upstream", lambda self, entry, *_: False)
     for entry in pool.entries():
         pool.mark_exhausted_and_rotate(status_code=402, credential_id=entry.id, failure_reason="billing")
     assert pool.select() is None
@@ -73,7 +73,7 @@ def test_model_less_selection_ignores_only_model_benches(auth_store, monkeypatch
 ])
 def test_credential_wide_exhaustion_blocks_requests_and_explicit_leases(auth_store, monkeypatch, provider, model):
     pool = load_pool(provider)
-    monkeypatch.setattr(type(pool), "_codex_quota_restored_upstream", lambda self, entry: False)
+    monkeypatch.setattr(type(pool), "_codex_quota_restored_upstream", lambda self, entry, *_: False)
     for entry in pool.entries():
         pool.mark_exhausted_and_rotate(status_code=402, credential_id=entry.id, failure_reason="billing")
     assert pool.select(model=model) is None

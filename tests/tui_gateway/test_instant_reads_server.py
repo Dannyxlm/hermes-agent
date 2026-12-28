@@ -16,8 +16,9 @@ from starlette.testclient import TestClient
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
 from tests.persistence_sqlite.core._fork_store import SessionDB
+from tests.tui_gateway import test_protocol
 from tests.tui_gateway.test_mobile_push import Sender
-from tests.tui_gateway.test_protocol import _restore_stdout, server as server  # noqa: F401
+from tests.tui_gateway.test_protocol import _restore_stdout
 from tui_gateway import mobile_history_cache
 from tui_gateway.mobile_push import PushService, Scope
 from tui_gateway.mobile_push_payloads import (
@@ -26,6 +27,8 @@ from tui_gateway.mobile_push_payloads import (
     MAX_INLINE_REPLY_BYTES,
     alert_payload,
 )
+
+server = pytest.fixture()(test_protocol.server.__wrapped__)
 
 
 # ── S1a: Bounded paged display read in _live_session_payload ─────────────────
@@ -240,6 +243,7 @@ def test_s1c_session_info_does_not_block_on_cold_skills_and_isolates_profiles(
 ):
     """Cold _session_info() must return immediately without waiting on get_available_skills(),
     preserve metadata mirror skills, and warm asynchronously strictly per owning profile."""
+    import tools.mcp.manager as mcp_manager
     from hermes_cli import banner
     from hermes_constants import get_hermes_home
 
@@ -268,7 +272,7 @@ def test_s1c_session_info_does_not_block_on_cold_skills_and_isolates_profiles(
     monkeypatch.setattr(banner, "get_available_skills", slow_skills)
     monkeypatch.setattr(server.git_probe, "branch", lambda _cwd: "")
     monkeypatch.setattr(server, "_session_project_info", lambda _s, _c: None)
-    monkeypatch.setattr("tools.mcp.manager.get_mcp_status", lambda: [])
+    monkeypatch.setattr(mcp_manager, "get_mcp_status", list)
 
     agent_default = SimpleNamespace(model="m1", provider="p1", tools=[], session_id="s-def")
     sess_default = {
@@ -279,6 +283,10 @@ def test_s1c_session_info_does_not_block_on_cold_skills_and_isolates_profiles(
         "_metadata_mirror": {"skills": {"cached": ["mirror-skill"]}},
     }
 
+    # The first call in a process imports modules, which takes seconds on a slow machine. The limit is for the scan.
+    server._session_info(SimpleNamespace(model="m0", provider="p0", tools=[], session_id="s-imports"), {
+        "session_key": "s-imports", "profile_home": str(tmp_path / "profiles" / "imports"),
+        "history_lock": threading.Lock()})
     t0 = time.perf_counter()
     info_cold = server._session_info(agent_default, sess_default)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -488,7 +496,7 @@ def test_s3_and_s4_prompt_turn_invalidates_owning_profile_cache_and_defers_compl
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda s: True)
     monkeypatch.setattr(server, "_admit_prompt_turn", lambda *a, **k: ([], agent))
     monkeypatch.setattr(server, "_record_turn_marker", lambda *a, **k: "mk")
-    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", 80, None))
+    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", "hi", 80, None))
     monkeypatch.setattr(server, "_invoke_agent", lambda *a, **k: None)
     monkeypatch.setattr(server, "_absorb_turn_result", lambda *a, **k: "")
     monkeypatch.setattr(
@@ -609,7 +617,7 @@ def test_s4_deferred_completion_apns_still_delivers_once_when_post_hook_raises(s
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda s: True)
     monkeypatch.setattr(server, "_admit_prompt_turn", lambda *a, **k: ([], agent))
     monkeypatch.setattr(server, "_record_turn_marker", lambda *a, **k: "mk")
-    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", 80, None))
+    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", "hi", 80, None))
     monkeypatch.setattr(server, "_invoke_agent", lambda *a, **k: None)
     monkeypatch.setattr(server, "_absorb_turn_result", lambda *a, **k: "")
     monkeypatch.setattr(
@@ -694,7 +702,7 @@ def test_s4_deferred_completion_apns_flushes_in_innermost_finally_when_cleanup_r
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda s: True)
     monkeypatch.setattr(server, "_admit_prompt_turn", lambda *a, **k: ([], agent))
     monkeypatch.setattr(server, "_record_turn_marker", lambda *a, **k: "mk")
-    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", 80, None))
+    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", "hi", 80, None))
     monkeypatch.setattr(server, "_invoke_agent", lambda *a, **k: None)
     monkeypatch.setattr(server, "_absorb_turn_result", lambda *a, **k: "")
     monkeypatch.setattr(
@@ -997,19 +1005,17 @@ def test_s1c_profile_skills_cache_refreshes_in_background_after_ttl(server, monk
     monkeypatch.setattr(banner, "get_available_skills", scan_skills)
     sess = {"profile_home": str(home_prof)}
 
-    # Cold miss kicks off initial warm
+    # Cold miss kicks off initial warm. Watch the cache itself: a second read that crosses the end of
+    # the scan may start another one, which is not what this test is about.
+    resolved = str(home_prof.resolve())
     assert server._cached_profile_skills(sess) is None
     deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        got = server._cached_profile_skills(sess)
-        if got == {"v1": ["old-skill"]}:
-            break
+    while resolved not in server._profile_skills_cache and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert got == {"v1": ["old-skill"]}
+    assert server._cached_profile_skills(sess) == {"v1": ["old-skill"]}
     assert calls[0] == 1
 
     # Age the entry past the 300s TTL: call MUST return stale snapshot immediately (no stall) AND trigger background refresh
-    resolved = str(home_prof.resolve())
     with server._profile_skills_lock:
         old_ts, old_skills = server._profile_skills_cache[resolved]
         server._profile_skills_cache[resolved] = (old_ts - server._PROFILE_SKILLS_TTL_SECONDS - 1.0, old_skills)

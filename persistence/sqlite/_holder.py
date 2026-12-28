@@ -386,6 +386,8 @@ class StoreHolder:
         finally:
             del caller
         self._lock = threading.Lock()
+        # The writer connection known to have the activity step columns (_store/activity_steps.py).
+        self._step_columns_conn: Optional[sqlite3.Connection] = None
         # Read-path split (WAL only): reads borrow from a BOUNDED read-only pool so they
         # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
         # per-thread connections pinned fds for the process lifetime and hit EMFILE.

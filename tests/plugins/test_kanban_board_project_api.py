@@ -146,7 +146,8 @@ def test_board_scoped_to_another_agents_project_keeps_it_for_tasks(client, other
     listed_board = next(b for b in client.get("/api/plugins/kanban/boards").json()["boards"] if b["slug"] == "grant")
     assert listed_board["project_name"] == "Grant proposal"
 
-    task_id = client.post("/api/plugins/kanban/tasks?board=grant", json={"title": "draft budget"}).json()["task"]["id"]
+    task_id = client.post("/api/plugins/kanban/tasks?board=grant", json={
+        "title": "draft budget", "model_override": "demo-model", "provider_override": "demo"}).json()["task"]["id"]
     conn = kbc.connect(board="grant")
     try:
         task = kb.get_task(conn, task_id)

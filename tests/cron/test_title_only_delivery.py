@@ -253,13 +253,12 @@ def test_a_send_redelivered_after_reconnect_is_titled_and_framed(photon, monkeyp
     photon.fail = None
     runner = object.__new__(GatewayRunner)
 
-    async def adapter_for(_row):
-        return photon.adapter
-
     async def no_timers():
         return None
 
-    runner._obligation_adapter, runner._arm_flood_timers_for_waiting_rows = adapter_for, no_timers
+    runner.adapters = {photon.adapter.platform: photon.adapter}
+    runner._authorization_adapter = lambda platform, _profile: runner.adapters[platform]
+    runner._arm_flood_timers_for_waiting_rows = no_timers
     row = {**rows[0], "attempts": 1, "needs_marker": True}
     assert asyncio.run(runner._redeliver_claimed_obligations([row])) == 1
     assert photon.sent[0]["text"].endswith(TITLED)

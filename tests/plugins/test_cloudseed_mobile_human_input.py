@@ -52,7 +52,7 @@ def client(monkeypatch, tmp_path, request):
             pytest.fail('Human-input body must not be forwarded into an isolated plugin')
         monkeypatch.setattr(dashboard, '_hosted_plugin_for_request',
                             lambda name: (SimpleNamespace(asgi_request=forbidden_asgi), '/fixture', '/fixture/api.py'))
-        dashboard._mount_hosted_plugin_api(app, {'name': 'cloudseed_mobile'}, 'api.py')
+        dashboard._mount_hosted_plugin_api(app, {'name': 'cloudseed_mobile', '_dir': '/fixture'}, 'api.py')
     else:
         app.include_router(api.router, prefix='/api/plugins/cloudseed_mobile',
                            dependencies=[Depends(_plugin_route_secret_scope)])

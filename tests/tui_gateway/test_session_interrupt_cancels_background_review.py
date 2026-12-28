@@ -22,6 +22,7 @@ cause.
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -35,7 +36,8 @@ def server():
     with patch.dict(
         "sys.modules",
         {
-            "hermes_constants": MagicMock(get_hermes_home=MagicMock(return_value="/tmp/hermes_test")),
+            "hermes_constants": MagicMock(get_hermes_home=MagicMock(return_value=Path("/tmp/hermes_test")),
+                                          assert_named_profile_home_live=MagicMock()),
             "hermes_cli.env_loader": MagicMock(),
             "hermes_cli.banner": MagicMock(),
             "hermes_state": MagicMock(),

@@ -1813,6 +1813,12 @@ def _handle_browser_exec(args: dict, **kw):
         _exec_local_engine.reset(token)
 
 
+def _browser_exec_deadline_floor(args: dict) -> float:
+    """How long one call may block (see ToolEntry.deadline_floor): the ``timeout_s`` the schema offers, plus
+    the drain after it fires. Cut earlier, the call loses its output while the script keeps driving the page."""
+    return _clamp_timeout(args.get("timeout_s", _DEFAULT_TIMEOUT_S)) + _POST_KILL_DRAIN_S
+
+
 registry.register(
     name="browser_exec",
     toolset="browser-use",
@@ -1822,4 +1828,5 @@ registry.register(
     dynamic_schema_overrides=_dynamic_schema_overrides,
     emoji="🌐",
     compat_args=("local",),  # advertised only when a local browser is on offer
+    deadline_floor=_browser_exec_deadline_floor,
 )

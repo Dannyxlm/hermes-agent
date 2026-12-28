@@ -112,7 +112,8 @@ def test_driven_tab_whose_form_has_not_rendered_is_still_the_only_candidate(supe
 def test_driven_tab_elsewhere_falls_back_to_the_origin_walk(supervisor):
     sup, cdp = supervisor
     sup.set_driven_target("T-closed-or-on-another-site")
-    assert sup.focus_page(_ORIGIN, accept="true") == {"ok": True, "url": f"{_ORIGIN}/login?old"}
+    assert sup.focus_page(_ORIGIN, accept="true") == {
+        "ok": True, "url": f"{_ORIGIN}/login?old", "session_id": "S-T-stale"}
     # The fork attaches candidates to probe them; only the winner gets page domains enabled.
     assert cdp.page_enabled == ["S-T-stale"]
 

@@ -8,6 +8,7 @@ import pytest
 import hermes_constants
 from gateway import host_attach, host_rendezvous, host_topology, status
 from hermes_cli import gateway_multiplex_served, profiles
+from hermes_cli.web_routers.profile_sessions_cache import invalidate_profiles_list_cache
 from hermes_cli.web_routers.profiles import _profile_to_dict, list_profiles_endpoint
 
 
@@ -69,6 +70,8 @@ def roster(tmp_path, monkeypatch):
 
 
 async def _rows():
+    # Each call stands for a poll after the list's few-second reuse window.
+    invalidate_profiles_list_cache()
     result = await list_profiles_endpoint()
     return {row["name"]: row for row in result["profiles"]}
 

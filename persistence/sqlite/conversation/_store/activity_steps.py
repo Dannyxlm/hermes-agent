@@ -1,13 +1,22 @@
 """Read activity labels across legacy-column and side-table stores."""
 
 
-def _has_step_columns(conn):
-    return {'last_activity_kind', 'last_activity_tool'} <= {
+def _has_step_columns(holder, conn):
+    """Whether *conn*'s sessions table has the step columns; runs on the holder's write transaction.
+
+    Only a yes is remembered, for that connection: a migration can add the columns under an open
+    connection, but nothing drops them from a live store."""
+    if holder._step_columns_conn is conn:
+        return True
+    found = {'last_activity_kind', 'last_activity_tool'} <= {
         row[1] for row in conn.execute('PRAGMA table_info(sessions)')}
+    if found:
+        holder._step_columns_conn = conn
+    return found
 
 
-def write_step(conn, session_id, kind, tool):
-    if _has_step_columns(conn):
+def write_step(holder, conn, session_id, kind, tool):
+    if _has_step_columns(holder, conn):
         conn.execute('UPDATE sessions SET last_activity_kind=?,last_activity_tool=? WHERE id=?',
                      (kind, tool, session_id))
         # A new write (including a clear) supersedes any side-table-only label.

@@ -160,3 +160,21 @@ def test_an_existing_short_dir_is_claimed_only_when_private_and_real(tmp_path):
     assert claim(str(ok))
     assert not claim(str(loose))
     assert not claim(str(tmp_path / "hbh-link"))
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root writes to a 0500 dir")
+def test_an_existing_short_dir_this_process_cannot_write_to_falls_through_to_the_next_root(tmp_path, monkeypatch):
+    """A sandboxed chat sees ``/run/user/<uid>`` mounted read-only, where mkdir of a dir an unsandboxed process
+    made answers EEXIST, not EROFS: claiming it left browser_exec no place for its lease, pid and socket."""
+    monkeypatch.setattr(harness_dirs, "claim_private_dir", _REAL_CLAIM)
+    runtime_root, temp_root = tmp_path / "rt", tmp_path / "tmp"
+    runtime_root.mkdir(mode=0o700)
+    temp_root.mkdir()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_root))
+    monkeypatch.setattr("hermes_constants.socket_safe_tmpdir", lambda: str(temp_root))
+    first = harness_dirs._claim_short_dir("deep-home\0tag", None)
+    assert first and os.path.dirname(first) == str(runtime_root)
+    os.chmod(first, 0o500)
+    fallback = harness_dirs._claim_short_dir("deep-home\0tag", None)
+    assert fallback == str(temp_root / os.path.basename(first))

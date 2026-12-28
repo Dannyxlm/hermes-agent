@@ -478,7 +478,7 @@ def _(rid, params: dict) -> dict:
             skill_sources.update(sources)
             return sources
 
-        return SimpleNamespace(get_interactive_skill_commands=interactive_skills,
+        return SimpleNamespace(get_interactive_skill_commands=interactive_skills, revoked_command_notices=module.revoked_command_notices,
                                skill_command_collision_note=getattr(module, "skill_command_collision_note", None))
 
     cwd = _completion_cwd({**params, "profile": profile})

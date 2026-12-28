@@ -88,7 +88,9 @@ def test_batch_probes_use_indexes_and_never_read_transcripts_or_write(client, pr
     assert response.json()['thread_session_ids'] == ['tip']
     assert len(plans) == 2
     assert any('idx_sessions_parent' in step for step in plans[0]), plans
-    assert any('idx_work_launches_child' in step for step in plans[1]), plans
+    # The partial index over bound thread launches matches both keys, not the child id alone.
+    assert any('idx_work_launches_thread_child (child_profile=? AND child_session_id=?)' in step
+               for step in plans[1]), plans
     print('Membership query plans:', plans)
 
 
