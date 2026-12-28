@@ -14,7 +14,7 @@ SESSION_SIGNATURE_FIELDS = (
     "started_at", "ended_at", "end_reason", "message_count", "tool_call_count",
     "cwd", "git_branch", "git_repo_root", "title", "title_source", "profile_name",
     "archived", "pinned", "hidden", "last_read_at", "handoff_state", "settled",
-    "settle_after_run", "transcript_revision",
+    "settle_after_run", "transcript_revision", "project_id",
 )
 RETAIN_CHANGES = 4096
 TABLE = "session_projection_changes"

@@ -92,8 +92,9 @@ def test_session_projection_digest_and_watcher_detect_visible_edits(seeded):
         watcher = _session_db_content_sig(store.store_path)
         assert digest is not None and digest[0] == SESSION_PROJECTION_FIELDS
         assert watcher is not None
-        # The watcher has no project_id, and also follows same-length transcript rewrites.
-        assert set(SESSION_PROJECTION_FIELDS) ^ set(watcher[0]) == {"project_id", "transcript_revision"}
+        # The watcher also follows same-length transcript rewrites.
+        assert set(watcher[0]) - set(SESSION_PROJECTION_FIELDS) == {"transcript_revision"}
+        assert set(SESSION_PROJECTION_FIELDS) <= set(watcher[0])
         with store.holder()._read_ctx() as conn:
             fields = ", ".join(SESSION_PROJECTION_FIELDS)
             rows = list(conn.execute(f"SELECT {fields} FROM sessions ORDER BY id"))
