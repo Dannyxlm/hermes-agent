@@ -5,7 +5,6 @@ native control ticket, or the owner signed in to the Webapp: gateway.owner_ident
 The historical ID becomes the stable logical owner without copying its messages.
 Compression and reset may later advance the physical target, never FIFO identity.
 """
-import asyncio
 from dataclasses import asdict, replace
 from datetime import datetime
 from functools import partial
@@ -18,6 +17,7 @@ from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence, owner_rule
+from persistence.core.answering import to_thread
 from persistence.core.errors import AuthorityRefusal, MUTATION_GUARD_REFUSALS
 from persistence.conversation.sessions import parse_model_config
 
@@ -113,7 +113,7 @@ async def local_segment_owner(authority, actor, ref):
     changes ``authority.sessions``, and is judged as it is then: one retired during the read is mounted
     again, one deleted during it is ``not_found``. Callers authorize the returned ref after this await.
     """
-    stored = await asyncio.to_thread(_stored_segment, authority, ref)
+    stored = await to_thread(_stored_segment, authority, ref)
     if stored is None:
         return ref
     owner = SessionRef(authority.profile_id, stored[0].chat_id)
