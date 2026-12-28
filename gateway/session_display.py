@@ -97,7 +97,7 @@ def submission_turn_scope(admission_id, submission_id, submission_ids=None):
 def current_submission_id() -> str | None:
     """The admitted ``request_id`` bound to the currently executing turn, if any."""
     bound = _submission_turn.get()
-    return bound[1] if bound is not None and isinstance(bound[1], str) else None
+    return bound[1]['submission_id'] if bound is not None else None
 
 
 def admission_submission(event):

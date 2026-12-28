@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 
 from agent.api_value_pricing import (
     PRICING_SNAPSHOT_FILENAME,
+    bundled_rate_cards,
     estimate_aggregate_api_value_decimal,
     estimate_api_value,
     estimate_api_value_decimal,
     get_api_value_rates,
     invalidate_pricing_overlay_cache,
 )
+from agent.pricing_refresh import detect_bundled_drift
 from agent.usage_pricing import CanonicalUsage, estimate_usage_cost
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
@@ -298,3 +301,21 @@ def test_malformed_overlay_never_raises_and_curated_precedence_holds_under_openr
                    input_tokens=100_000, output_tokens=10_000, api_call_count=1, turn_id="t1")
         cost = raw_holder(db)._read_one("SELECT estimated_cost_usd FROM usage_events")[0]
         assert cost == pytest.approx(0.30)
+
+
+@pytest.mark.parametrize("model", ["gemini-3.7-flash", "gemini-3.8-flash"])
+def test_gemini_flash_intro_price_ends_at_pacific_new_year(monkeypatch, model):
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    for hour, minute, expected in [(7, 59, Decimal("4.575")), (8, 0, Decimal("9.15"))]:
+        now = datetime(2027, 1, 1, hour, minute, tzinfo=UTC)
+        monkeypatch.setattr("agent.usage_pricing._UTC_NOW", lambda now=now: now)
+        for name, provider in [(model, "gemini"), (model, ""), (f"google/{model}", "openrouter")]:
+            assert estimate_api_value_decimal(name, usage, provider=provider)["estimated_cost_usd"] == expected
+        assert estimate_usage_cost(model, usage, provider="google").amount_usd == expected
+        assert estimate_usage_cost(model, usage, provider="gemini").amount_usd == expected
+
+        card = bundled_rate_cards()["google"][model]
+        catalog = {"input": "1.5", "output": "7.5", "cache_read": "0.15", "cache_write": None}
+        drift = detect_bundled_drift({"google": {model: catalog}})
+        assert card.input + card.output + card.cache_read == expected
+        assert bool(drift) == (expected == Decimal("4.575"))

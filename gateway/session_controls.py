@@ -876,7 +876,7 @@ class AuthorityConnection:
         if set(params) != {'session_id'}:
             raise AuthorityRefusal('invalid_params')
         from gateway.session_local_migration import local_segment_owner
-        ref = local_segment_owner(self.authority, self.actor, ref)
+        ref = await local_segment_owner(self.authority, self.actor, ref)
         await self.authority.resolve(self.actor, ref)
         return {**await snapshot_info(self.authority, ref), **self._write_verdict(ref)}
 

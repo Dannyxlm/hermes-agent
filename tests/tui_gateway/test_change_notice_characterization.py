@@ -55,6 +55,10 @@ def large_template(tmp_path_factory) -> Path:
     return _new_store(home, ((f"s{i}", f"Chat {i}", float(i), float(i)) for i in range(LARGE)))
 
 
+# Attached to every notice from the store itself; ``test_change_watcher_scope.py`` pins them.
+_REVISIONS = ("list_revision", "structure_revision", "store_schema_cookie")
+
+
 class _Watcher:
     """One profile store plus the watcher's last-broadcast baseline for it."""
 
@@ -66,7 +70,7 @@ class _Watcher:
 
     def sig(self) -> ProfileSessionSig:
         return ProfileSessionSig(
-            db_path=self.db, db_identity=server._db_identity(self.db), sig=server._session_rows_sig(self.db, None)[0],
+            db_path=self.db, db_identity=server._db_identity(self.db), sig=server._session_db_content_sig(self.db),
         )
 
     def write(self, *statements: str) -> None:
@@ -81,7 +85,7 @@ class _Watcher:
     def diff(self, after: ProfileSessionSig) -> dict | None:
         payload = diff_profile_sessions("default", self.state, after, self.log)
         self.state = after
-        return payload
+        return payload and {key: value for key, value in payload.items() if key not in _REVISIONS}
 
 
 @pytest.fixture()
@@ -349,3 +353,16 @@ def test_seed_of_an_absent_store_is_an_empty_baseline(tmp_path):
     sig = ProfileSessionSig(db_path=tmp_path / "state.db", db_identity=None, sig=None)
     seed_session_baseline(sig)
     assert (sig.fingerprints, sig.revision, sig.truncated) == ({}, None, False)
+
+
+def test_a_replaced_store_is_not_read_through_the_old_baseline(small, tmp_path):
+    other = _new_store(tmp_path / "other", ((f"s{i}", f"Other {i}", float(i), float(i)) for i in range(3)))
+    with closing(sqlite3.connect(other)) as conn:  # its journal covers the baseline's revision too
+        conn.execute("UPDATE sessions SET title = title || '!'")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for suffix in ("-wal", "-shm"):
+        Path(f"{small.db}{suffix}").unlink(missing_ok=True)
+    other.replace(small.db)
+    assert small.poll() == {**FULL, "seq": 1}
+    assert small.state.fingerprints == read_session_fingerprints(small.db)

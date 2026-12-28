@@ -19,7 +19,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Optional
 
-from agent.usage_pricing import CanonicalUsage
+from agent.usage_pricing import CanonicalUsage, gemini_flash_intro_ended
 from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
@@ -218,6 +218,10 @@ _GOOGLE_CARDS: dict[str, RateCard] = {
                                     tiers=_GEMINI_31_PRO_TIER),
 }
 
+# Gemini 3.7/3.8 Flash list rates once the introductory price in ``_GOOGLE_CARDS`` ends.
+_GEMINI_FLASH_STANDARD = _card("1.5", "7.5", "0.15", None, source_url=GOOGLE_SOURCE, pricing_date="2027-01-01")
+_GEMINI_FLASH_INTRO_CARDS = (_GOOGLE_CARDS["gemini-3.8-flash"], _GOOGLE_CARDS["gemini-3.7-flash"])
+
 _GROK_47_TIER = (ContextTier(
     threshold_tokens=200_000, input=Decimal(4), output=Decimal(12), cache_read=Decimal(1), inclusive=True,
 ),)
@@ -282,9 +286,17 @@ _overlay_lock = threading.Lock()
 _overlay_cache: dict[str, tuple[float, Optional[tuple[int, int]], dict[str, dict[str, RateCard]]]] = {}
 
 
+def _in_force(card: RateCard) -> RateCard:
+    """The card that applies today: an introductory Gemini Flash card gives way when its window ends."""
+    if any(card is intro for intro in _GEMINI_FLASH_INTRO_CARDS) and gemini_flash_intro_ended():
+        return _GEMINI_FLASH_STANDARD
+    return card
+
+
 def bundled_rate_cards() -> dict[str, dict[str, RateCard]]:
-    """Read-only view of the curated bundled rate cards by canonical vendor."""
-    return {vendor: dict(cards) for vendor, cards in _BUNDLED_TABLES.items()}
+    """Read-only view of the curated bundled rate cards in force today, by canonical vendor."""
+    return {vendor: {model: _in_force(card) for model, card in cards.items()}
+            for vendor, cards in _BUNDLED_TABLES.items()}
 
 
 def invalidate_pricing_overlay_cache() -> None:
@@ -520,6 +532,11 @@ def _lookup_openrouter(model: str) -> Optional[RateCard]:
 
 
 def _api_value_rate_card(model: str, *, provider: str) -> tuple[str, Optional[RateCard], Optional[str]]:
+    name, card, source = _find_rate_card(model, provider=provider)
+    return name, _in_force(card) if card is not None else None, source
+
+
+def _find_rate_card(model: str, *, provider: str) -> tuple[str, Optional[RateCard], Optional[str]]:
     raw_provider = (provider or "").strip().lower()
     if raw_provider in {"", "unknown"}:
         cleaned = (model or "").strip().lower()
