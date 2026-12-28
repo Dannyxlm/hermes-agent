@@ -378,6 +378,27 @@ class TestApprovalGatedPathsStayInsideSafeRoot:
         assert "credential" in (_check_write_denied(str(tmp_path / ".ssh" / "id_rsa")) or "")
         assert _check_write_denied(str(tmp_path / "host" / "new.txt")) is None
 
+    @pytest.mark.parametrize("op", ["Add File: new.txt\n+x", "Update File: old.txt\n@@\n-old\n+new", "Delete File: old.txt"])
+    def test_relative_header_outside_the_safe_root_is_refused_on_another_backend(self, tmp_path, monkeypatch, op):
+        # This process sits inside the safe root, the backend's shell does not.
+        from tools.builtin.files import tool as file_tools
+        from tools.builtin.files.operations import ShellFileOperations
+
+        container = self._mounted_file_ops(tmp_path, monkeypatch)
+        env = file_tools._get_file_ops().env
+        monkeypatch.setattr(type(env), "uses_host_filesystem", False, raising=False)
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "old.txt").write_text("old\n")
+        env.cwd = str(elsewhere)
+        ops = ShellFileOperations(env, cwd=str(elsewhere))
+        monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id="default": ops)
+        monkeypatch.setattr("tools.builtin.files.guards._resolved_or_raw", lambda p, task_id="default": str(elsewhere / p))
+        monkeypatch.chdir(container)
+        result = json.loads(file_tools.patch_tool(mode="patch", patch=f"*** Begin Patch\n*** {op}\n*** End Patch"))
+        assert "HERMES_WRITE_SAFE_ROOT" in result.get("error", ""), result
+        assert {f.name: f.read_text() for f in elsewhere.iterdir()} == {"old.txt": "old\n"}
+
     @pytest.mark.parametrize("ops", [
         "*** Add File: {host}/a.txt\n+a\n*** Add File: {outside}\n+b",
         "*** Update File: {outside}\n@@\n-old\n+new\n*** Delete File: {host}/keep.txt",
