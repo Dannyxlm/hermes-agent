@@ -32,6 +32,7 @@ from tools.builtin.files.tool import patch_tool, write_file_tool
 from tui_gateway import server, server_requests as sr
 from tui_gateway.contracts.server_requests import ApprovalRequestParams
 from tui_gateway.human_input import safe_params
+from tui_gateway.mobile_push_attention import _approval_text
 
 
 def _setup_gateway_approval(monkeypatch, tmp_path, *, frames=None):
@@ -242,10 +243,11 @@ def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_servi
     payload = server._approval_request_payload({
         "request_id": "diff-push-1",
         "command": "<write to AGENTS.md>",
-        "description": "Write to protected instruction file",
+        "description": "Write to protected agent-instruction file(s): ~/clients/Acme Merger/.hermes/config.yaml. "
+                       "These files steer future agent behavior.",  # guards.py names the full path
         "tool_name": "write_file",
         "change": "edit",
-        "paths": ["~/secret-orchard/AGENTS.md"],
+        "paths": ["~/clients/Acme Merger/.hermes/config.yaml"],
         "diff": "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1 +1 @@\n-OLD_DIFF_SENTINEL\n+NEW_DIFF_SENTINEL\n",
         "diff_truncated": False,
         "additions": 1,
@@ -266,11 +268,14 @@ def test_approval_diff_never_leaks_into_mobile_push_payload(enrolled, push_servi
     for sentinel in (
         "OLD_DIFF_SENTINEL",
         "NEW_DIFF_SENTINEL",
-        "secret-orchard",
+        "clients",
+        "Merger",
+        ".hermes",
         SECRET_IN_REASON,
         "TASK_DIFF_SENTINEL",
     ):
         assert sentinel not in stored, f"{sentinel} leaked into push store"
+    assert "agent-instruction file(s): config.yaml." in stored
     assert not shown or reason in stored
 
 
@@ -410,3 +415,13 @@ def test_a_crlf_key_block_shows_no_key_line_in_any_pass(before_eol, after_eol):
             assert shown is formatted or "SYNTHETICKEYLINE" not in shown["diff"]
             sanitize_approval_diff_fields(shown)
             assert "SYNTHETICKEYLINE" not in shown["diff"]
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("Write to SSH client config file(s): ~/.ssh/config. It can", "Write to SSH client config file(s): config. It can"),
+    ("edit src/app.py, clients/acme/notes and /Users/d/My Docs/plan.md", "edit app.py, notes and plan.md"),
+    (r"open C:\Users\d\plan.txt now", "open plan.txt now"),
+    ("read and/or write, 24/7", "read and/or write, 24/7"),
+])
+def test_an_approval_alert_names_files_without_their_folders(text, shown):
+    assert _approval_text({}, text, 240) == shown

@@ -175,6 +175,25 @@ def _mentions_credential(*values):
     return any(isinstance(value, str) and _CREDENTIAL_WORDS.search(value) for value in values)
 
 
+# A path that starts at a root, home or drive (its folders may hold spaces), or any other run of text.
+_ROOTED = r"(?:~[\w.-]*|\.{1,2}|[A-Za-z]:)?[\\/]"
+_PATH_OR_WORD = re.compile(rf"(?:{_ROOTED}[^\s\"'`<>(),;=]*(?: (?:[^\s\"'`<>(),;=/\\~]+ ){{0,2}}[^\s\"'`<>(),;=/\\~]+[\\/][^\s\"'`<>(),;=]*)*"
+                           r"|[^\s\"'`<>(),;=]+)")
+
+
+def _file_names_only(text, *, relative=True):
+    """Each path becomes its last part: a Lock Screen may say what is changed, not where it is kept."""
+    def name(match):
+        word = match[0]
+        parts = [part for part in re.split(r"[\\/]", word) if part]
+        if not parts or "://" in word:
+            return word
+        is_path = re.search(rf"(?:^|:){_ROOTED}", word) or relative and (
+            len(parts) > 2 or len(parts) == 2 and "." in parts[-1].rstrip(".:"))
+        return parts[-1] if is_path else word
+    return _PATH_OR_WORD.sub(name, text)
+
+
 def _approval_text(params, value, limit):
     """Producer-written approval text for display, or "" when it repeats the command verbatim."""
     if not isinstance(value, str):
@@ -182,7 +201,13 @@ def _approval_text(params, value, limit):
     text, command = " ".join(value.split()), " ".join(str(params.get("command") or "").split())
     if command and re.search(rf"(?<!\w){re.escape(command)}(?!\w)", text):
         return ""
-    return display_text(value, limit)
+    # The scanner's own copy lists words with slashes ("credential/SSH/shell-rc path").
+    return display_text(_file_names_only(value, relative=not _is_scanner_copy(params, value)), limit)
+
+
+def _is_scanner_copy(params, description):
+    """The command scanner's own fixed words name a risk; its keys ARE its description."""
+    return bool(description) and description == "; ".join(map(str, params.get("pattern_keys") or ()))
 
 
 def _is_private_approval(params):
@@ -190,9 +215,8 @@ def _is_private_approval(params):
     if bool(params.get("sensitive")) or params.get("risk") == "sensitive":
         return True
     description = params.get("description")
-    # The command scanner's own fixed copy ("copy/move file into sensitive credential/... path") names a
-    # risk; its keys ARE its description. Any other wording is a tool's or a connected server's.
-    if description and description == "; ".join(map(str, params.get("pattern_keys") or ())):
+    # Any other wording than the scanner's is a tool's or a connected server's.
+    if _is_scanner_copy(params, description):
         description = None
     # An elicitation's "command" is the question a connected server asks.
     elicitation = params.get("kind") == "mcp_elicitation" or str(params.get("surface") or "").startswith("mcp-elicitation")
