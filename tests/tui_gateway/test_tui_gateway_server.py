@@ -3537,7 +3537,7 @@ def test_session_resume_deferred_history_acknowledges_and_reuses(monkeypatch, ga
     seed_session(db, "large-session", "tui", parent_session_id="ancestor")
     for index in range(1200):
         db.messages.append("large-session", NewMessage(role="user" if index % 2 == 0 else "assistant", content=f"loaded {index}"))
-    read_history = type(db.messages).read_resume_conversations
+    read_history = type(db.messages).read_resume_with_prefix
     read_prefix = type(db.lineage).ancestor_display_prefix
     stored = read_history(db.messages, "large-session")
     loaded, display = ([m.as_openai_message() for m in rows] for rows in (stored.model, stored.display))
@@ -3553,7 +3553,7 @@ def test_session_resume_deferred_history_acknowledges_and_reuses(monkeypatch, ga
         history_calls.append(("prefix", target))
         return read_prefix(reader, target)
 
-    monkeypatch.setattr(type(db.messages), "read_resume_conversations", get_resume_conversations)
+    monkeypatch.setattr(type(db.messages), "read_resume_with_prefix", get_resume_conversations)
     monkeypatch.setattr(type(db.lineage), "ancestor_display_prefix", get_ancestor_display_prefix)
     monkeypatch.setattr(server, "_enable_gateway_prompts", lambda: None)
     monkeypatch.setattr(server, "_schedule_session_cap_enforcement", lambda: None)
@@ -3597,10 +3597,7 @@ def test_session_resume_deferred_history_acknowledges_and_reuses(monkeypatch, ga
         sid = first["result"]["session_id"]
         assert server._sessions[sid]["resume_history_ready"].wait(timeout=5.0)
         assert build_started.wait(timeout=5.0)
-        assert history_calls == [
-            ("resume", "large-session"),
-            ("prefix", "large-session"),
-        ]
+        assert history_calls == [("resume", "large-session")]  # one read brings the prefix too
         assert server._sessions[sid]["history"] == loaded
         assert server._sessions[sid]["display_history_prefix"] == ancestor
         assert server._sessions[sid]["resume_message_count"] == len(display) == 1201
@@ -3616,24 +3613,25 @@ def test_session_resume_deferred_history_acknowledges_and_reuses(monkeypatch, ga
 
 
 def test_session_resume_deferred_history_failure_can_retry(monkeypatch, gateway_db, hydration_workers):
-    first_released = threading.Event()
+    first_answered, first_released = threading.Event(), threading.Event()
     build_started = threading.Event()
     attempts = 0
 
     db = gateway_db
     seed_session(db, "retry-session", "tui")
     db.messages.append("retry-session", NewMessage(role="user", content="retry loaded"))
-    read_history = type(db.messages).read_resume_conversations
+    read_history = type(db.messages).read_resume_with_prefix
 
     def get_resume_conversations(reader, target):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
+            assert first_answered.wait(timeout=5.0)  # a read that fails sooner refuses the resume itself
             first_released.set()
             raise RuntimeError("sqlite read failed")
         return read_history(reader, target)
 
-    monkeypatch.setattr(type(db.messages), "read_resume_conversations", get_resume_conversations)
+    monkeypatch.setattr(type(db.messages), "read_resume_with_prefix", get_resume_conversations)
     monkeypatch.setattr(
         server,
         "_claim_active_session_slot",
@@ -3655,6 +3653,7 @@ def test_session_resume_deferred_history_failure_can_retry(monkeypatch, gateway_
             {"session_id": "retry-session", "defer_history": True},
         )
         first_sid = first["result"]["session_id"]
+        first_answered.set()
         assert first_released.wait(timeout=5.0)
         hydration_workers[0].join(timeout=5)
         assert not hydration_workers[0].is_alive()
@@ -3687,14 +3686,14 @@ def test_session_resume_deferred_history_close_cancels_build(monkeypatch, gatewa
     db = gateway_db
     seed_session(db, "cancel-session", "tui")
     db.messages.append("cancel-session", NewMessage(role="user", content="late"))
-    read_history = type(db.messages).read_resume_conversations
+    read_history = type(db.messages).read_resume_with_prefix
 
     def get_resume_conversations(reader, target):
         history_started.set()
         assert release_history.wait(timeout=5.0)
         return read_history(reader, target)
 
-    monkeypatch.setattr(type(db.messages), "read_resume_conversations", get_resume_conversations)
+    monkeypatch.setattr(type(db.messages), "read_resume_with_prefix", get_resume_conversations)
     monkeypatch.setattr(server, "_enable_gateway_prompts", lambda: None)
     monkeypatch.setattr(server, "_schedule_session_cap_enforcement", lambda: None)
     monkeypatch.setattr(

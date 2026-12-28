@@ -65,7 +65,7 @@ def test_warm_roots_skips_cached_paths_and_reprobes_expired_misses(monkeypatch, 
     from tui_gateway import git_probe
 
     now = [100.0]
-    monkeypatch.setattr(git_probe, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
+    monkeypatch.setattr(git_probe, "time", type("Clock", (), {"monotonic": lambda: now[0], "sleep": lambda _seconds: None}))
     repo, other = tmp_path / "repo", tmp_path / "other"
     (repo / ".git").mkdir(parents=True)
     other.mkdir()

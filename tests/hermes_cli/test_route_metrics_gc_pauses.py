@@ -100,7 +100,7 @@ def test_gateway_and_read_plane_lifespans_register_and_unregister(monkeypatch):
     async def idle(*_args, **_kwargs):
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(web_server_app, "_list_cloud_machines_at_boot", lambda: None)
+    monkeypatch.setattr("hermes_cli.cloud_agents.machines.start_discovery", lambda _name: None)
     monkeypatch.setattr(web_server_app, "_prewarm_compute_host_at_boot", lambda: None)
     monkeypatch.setattr(web_server_app, "run_reaper", idle)
     monkeypatch.setattr("hermes_cli.web_server._dashboard_selftest_loop", idle)

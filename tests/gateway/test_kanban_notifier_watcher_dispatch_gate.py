@@ -82,6 +82,9 @@ def _run_dispatcher_ticks(results_per_tick, caplog):
         def __init__(self, *_args):
             pass
 
+        def refresh_caps(self, _load_config):
+            pass
+
         def tick_once(self):
             return next(ticks)
 

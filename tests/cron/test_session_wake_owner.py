@@ -1,6 +1,7 @@
 """Scheduled wakes act for their exact stored chat owner, never a different login."""
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -68,7 +69,7 @@ def wake_owner(request, tmp_path, monkeypatch):
             params['subject'] = forwarded
         answer = json.loads(control.handle_request_line(json.dumps({
             'protocol': 1, 'id': 1, 'verb': 'session-ticket', 'params': params}).encode(),
-            peer_subject='uid:1000'))
+            peer_subject=f'uid:{os.getuid()}'))
         assert answer['ok'], answer
         grant = control.ticket_store.redeem(answer['result']['ticket'], profile_id=str(home), purpose=purpose)
         from persistence_assembly import open_persistence, profile_scope, store_location
