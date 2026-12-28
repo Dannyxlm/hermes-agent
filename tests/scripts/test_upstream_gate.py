@@ -142,3 +142,31 @@ def test_record_writes_todays_failures_and_keeps_the_unstable(repo, monkeypatch,
     assert gate.main() == 0
     assert json.loads((tmp_path / gate.KNOWN).read_text()) == {
         "base": base, "commit": head, "known": {"new": "boom in TEMP", "shaky": "unstable", "still": "reason"}}
+
+
+def test_a_failure_that_does_not_repeat_is_named_but_not_red(repo, monkeypatch, tmp_path, capsys):
+    commit, write = repo
+    base = commit()
+    write("tests/test_a.py", "def test():\n    pass\n")
+    write("tests/test_b.py", "def test():\n    pass\n")
+    head = commit()
+    subprocess.run(["git", "update-ref", "refs/remotes/origin/x", head], cwd=tmp_path, check=True)
+    first = {"tests/test_a.py::test": ["failed", "once"], "tests/test_b.py": ["failed", "the file did not finish"]}
+    second = {"tests/test_a.py::test": ["passed", ""], "tests/test_b.py::test": ["passed", ""]}
+    asked = []
+
+    def run_part(files, ref, saved, hosts):
+        asked.append(files)
+        return {"rows": second if "again" in saved.name else first, "seconds": 1, "workers": "1", "host": "boat"}
+
+    monkeypatch.setattr(gate, "run_part", run_part)
+    monkeypatch.setattr("sys.argv", ["upstream_gate.py", "--base", base, "--out", str(tmp_path / "out")])
+    assert gate.main() == 0
+    assert "tests/test_a.py::test" in capsys.readouterr().out and asked[1] == ["tests/test_a.py", "tests/test_b.py"]
+    second["tests/test_a.py::test"] = ["failed", "again"]
+    assert gate.main() == 1
+
+
+def test_a_file_that_hangs_twice_has_not_passed():
+    assert not gate.passed_again("tests/test_b.py", {"tests/test_b.py::test": ["passed", ""], "tests/test_b.py": ["failed", ""]})
+    assert not gate.passed_again("tests/test_b.py", {})

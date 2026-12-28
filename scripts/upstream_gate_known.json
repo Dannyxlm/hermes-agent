@@ -1,6 +1,6 @@
 {
  "base": "4f19896848cf7d09d934ec99c12f1c2e6c7de6ec",
- "commit": "faaad546cd646af5a89b50c1bf732b8dd1ec14ad",
+ "commit": "dc6888b3be7bb98ec6d68c35654bfd442fe30b88",
  "known": {
   "tests/agent/subagents/test_delegate_waves.py::test_stop_landing_while_the_run_acquires_its_credential_promises_nothing_and_the_child_never_runs": "assert False + where False = wait(30) + where wait = <threading.Event at 0x7e8dbb5d1970: unset>.wait",
   "tests/agent/test_codex_request_shape.py::test_ring_and_key_are_private_and_retention_is_bounded": "unstable, failed 1 of 3 runs",
@@ -87,6 +87,7 @@
   "tests/gateway/test_run_runtime_hot_serve_cleanup.py::test_failed_hot_serve_with_a_live_writer_parks_without_aborting_or_re_adopting": "AttributeError: 'types.SimpleNamespace' object has no attribute '_reconcile_changed_profiles'",
   "tests/gateway/test_session_client_env.py::test_configured_toolchain_names_a_local_client_omitted_never_leak_from_the_daemon": "AssertionError: assert (['/a', '/a',...'/configured') == (['/a', '/a',...'/configured') At index 1 diff: 'TEMP",
   "tests/gateway/test_session_client_env.py::test_host_values_apply_only_over_a_gateway_proven_local_attach": "AssertionError: assert ('TEMP 'openrouter') == ('/client/bin... 'openrouter') At index 0 diff: 'TEMP",
+  "tests/gateway/test_session_home_alert.py::test_a_failed_attention_turn_alerts_once_and_its_retry_never_again[Error code: 503 overloaded-True-flag0]": "unstable, failed 1 of 2 runs",
   "tests/gateway/test_session_images_queue.py::test_attach_bytes_enforces_attachment_limit": "AttributeError: 'types.SimpleNamespace' object has no attribute '_adapter_for_source'",
   "tests/gateway/test_session_images_queue.py::test_canonical_clients_never_auto_attach_deleted_staged_images": "AttributeError: 'types.SimpleNamespace' object has no attribute '_adapter_for_source'",
   "tests/gateway/test_session_images_queue.py::test_detach_and_close_clear_staged_images_and_peer_isolation": "AttributeError: 'types.SimpleNamespace' object has no attribute '_adapter_for_source'",
@@ -105,6 +106,7 @@
   "tests/hermes_cli/test_browse_read_single_connection.py::test_browse_leaves_the_process_init_error_alone[_lagging-None]": "sqlite3.OperationalError: error in trigger session_projection_update after drop column: no such column: OLD.last_read_at",
   "tests/hermes_cli/test_browse_read_single_connection.py::test_store_still_behind_after_the_catch_up_is_refused_by_name": "sqlite3.OperationalError: error in trigger session_projection_update after drop column: no such column: OLD.last_read_at",
   "tests/hermes_cli/test_cli_parser_lazy_imports.py::test_single_subcommand_target_routing_rules": "AssertionError: assert {'acp', 'appr...bundles', ...} == frozenset({'a...undles', ...}) Extra items in the left set: 'la",
+  "tests/hermes_cli/test_doctor.py": "unstable, failed 1 of 2 runs",
   "tests/hermes_cli/test_external_systemd_unit.py::test_generated_outdated_unit_still_refreshes[True]": "assert False + where False = <function refresh_systemd_unit_if_needed at 0x7f093e9f6b90>(system=True) + where <function ",
   "tests/hermes_cli/test_external_systemd_unit.py::test_legacy_generated_unit_still_refreshes[--profile example gateway run]": "AssertionError: expected call not found. Expected: mock(system=True, run_as_user='service') Actual: mock(system=True, ru",
   "tests/hermes_cli/test_external_systemd_unit.py::test_legacy_generated_unit_still_refreshes[gateway run --replace]": "AssertionError: expected call not found. Expected: mock(system=True, run_as_user='service') Actual: mock(system=True, ru",

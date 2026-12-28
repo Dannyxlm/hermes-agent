@@ -12,7 +12,8 @@ It runs two groups and nothing else, because upstream already ran its own suite:
 
 The parts run at the same time on Linux machines from ``compute-run``, never on GitHub's paid minutes.
 Each part clones the pushed commit into a throwaway home. Finished parts are kept under ``--out``, so the
-same command after a lost machine runs only what is missing.
+same command after a lost machine runs only what is missing. New failures run a second time: one that then passes
+is named, but not red.
 """
 from __future__ import annotations
 
@@ -294,6 +295,13 @@ def run_part(files: list[str], ref: str, saved: Path, hosts: list[str]) -> dict 
     return report
 
 
+def passed_again(name: str, rows: dict[str, list[str]]) -> bool:
+    """Whether a second run of its file cleared a new failure (a bare file name: the file did not finish)."""
+    if "::" in name:
+        return rows.get(name, [""])[0] == "passed"
+    return name not in rows and any(test.startswith(name + "::") for test in rows)
+
+
 def reason(detail: str) -> str:
     """One line of the failure for the list, without this run's temp paths."""
     return re.sub(r"/(?:var/)?tmp/[^\s'\"]*", "TEMP", " ".join(detail.split()))[:120]
@@ -351,18 +359,29 @@ def main() -> int:
         spent += report["seconds"]
         print(f"part {parts[done]}/{count}: {len(report['rows'])} tests, {report['seconds']} s on {report['host']}, {report['workers']} workers", flush=True)
     new, passed = verdict(rows, listed["known"])
+    # A new failure must repeat. One that does not is printed, never dropped: a merge can bring a race too.
+    shaky: dict[str, str] = {}
+    suspects = sorted({name.split("::")[0] for name in new})
+    if 0 < len(suspects) <= args.part_size:
+        again = run_part(suspects, ref, out / f"{plan}-again-{hashlib.sha256(chr(10).join(suspects).encode()).hexdigest()[:8]}.json", args.hosts.split(","))
+        if again is None:
+            lost.append(0)
+        else:
+            shaky = {name: detail for name, detail in new.items() if passed_again(name, again["rows"])}
+            new = {name: detail for name, detail in new.items() if name not in shaky}
     print(f"\n{len(rows)} tests, {spent // 60} machine minutes, {round((time.time() - started) / 60)} minutes here")
     if passed:
         print(f"\n{len(passed)} known failures pass now; --record takes them off the list:", *passed, sep="\n  ")
-    if new:
-        print(f"\nNEW failures ({len(new)}):", *(f"{name}\n      {' '.join(detail.split())[:200]}" for name, detail in new.items()), sep="\n  ")
+    for title, names in (("FAILED ONCE, then passed alone; look for a race, --record lists them as unstable", shaky), ("NEW failures", new)):
+        if names:
+            print(f"\n{title} ({len(names)}):", *(f"{name}\n      {' '.join(detail.split())[:200]}" for name, detail in names.items()), sep="\n  ")
     if lost:
-        print(f"\nINCOMPLETE: parts {sorted(lost)} gave no result. Run the same command again.")
+        print(f"\nINCOMPLETE: parts {sorted(lost)} gave no result (0 is the second run). Run the same command again.")
         return 2
     if args.record:
-        failed = {name: why for name, why in listed["known"].items() if why.startswith(UNSTABLE) and name in rows}
+        failed = {name: why for name, why in listed["known"].items() if why.startswith(UNSTABLE) and (name in rows or name in files)}
         failed |= {name: listed["known"].get(name) or reason(detail) for name, (outcome, detail) in rows.items() if outcome == "failed"}
-        failed = dict(sorted(failed.items()))
+        failed = dict(sorted((failed | dict.fromkeys(shaky, f"{UNSTABLE}, failed 1 of 2 runs")).items()))
         write(REPO / KNOWN, json.dumps({"base": base, "commit": ref, "known": failed}, indent=1, ensure_ascii=False) + "\n")
         print(f"\nrecorded {len(failed)} known failures in {KNOWN}")
         return 0
