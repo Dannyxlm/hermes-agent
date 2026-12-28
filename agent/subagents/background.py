@@ -227,23 +227,23 @@ def _prune_durable_records() -> None:
 
 
 def merge_completion_children(event, result, task, partial):
-    """A terminal batch incorporates child facts committed before this transaction."""
+    """Merge child facts committed before this transaction. Only the notice (*event*) calls a resuming child waiting."""
     if not task.get('is_batch') or not partial.get('partial'):
         return
-    recorded = {r['task_index']: r for r in partial.get('results', [])
-                if type(r.get('task_index')) is int}
+    waiting = {r.get('task_index') for r in event.get('results') or [] if r.get('status') == 'waiting_to_resume'}
+    recorded = {r['task_index']: r for r in partial.get('results', []) if type(r.get('task_index')) is int}
     for entry in result.get('results', []):
         if type(entry.get('task_index')) is not int:
             continue
         incoming = dict(entry)
         placeholder = incoming.pop('_completion_placeholder', False)
-        index = incoming['task_index']
-        if not placeholder or index not in recorded:
-            recorded[index] = incoming
+        if not placeholder or incoming['task_index'] not in recorded:
+            recorded[incoming['task_index']] = incoming
     indexes = task.get('task_indexes') or list(range(len(task.get('goals') or [])))
     children = [recorded.get(i) or {'task_index': i, 'status': 'unknown', 'summary': None,
                                    'error': event.get('error')} for i in indexes]
-    event['results'] = result['results'] = children
+    result['results'] = children
+    event['results'] = [{**r, 'status': 'waiting_to_resume'} if r['task_index'] in waiting else r for r in children]
 
 
 def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delivery: str = "pending") -> Optional[str]:
