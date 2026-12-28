@@ -53,7 +53,7 @@ _TEST = re.compile(r"(^|/)test_[^/]*\.py$")
 _TREE = re.compile(r"(^|/)(tests|evals)/")
 _NEEDS_SERVICES = re.compile(r"(^|/)(integration|e2e|docker)/")
 # What the runner (scripts/run_tests_parallel.py) prints: a progress line per file, then the output of each red one.
-_FILE_DONE = re.compile(r"\] [✓✗] (\S+\.py) \(")
+_FILE_DONE = re.compile(r"\] [✓✗] (\S+\.py) \((?:[^()]*, )?([\d.]+)s\)")
 _FILE_FAILED = re.compile(r"\] ✗ (\S+\.py) \(")
 _FILE_OUTPUT = re.compile(r"^--- (\S+\.py) ---$", re.MULTILINE)
 _KILLED = re.compile(r"\A\s*\((?:\d+s exceeded|interpreter crashed)|^\(pytest child exit status \d+\)$", re.MULTILINE)
@@ -62,6 +62,7 @@ STARTED = "GATE-PART-STARTED"  # without it in the output the machine never ran 
 HOSTS = ("boat", "colab")  # Linux, and never the machine that serves Hermes
 UNSTABLE = "unstable"  # a known failure whose reason starts with this may pass and stays on the list
 LIMIT = 3400  # seconds one part may run (Boat stops at 3600)
+SLOW = 15  # seconds from which the list keeps a file's time, to give every part as much work
 PATIENCE = 6 * 3600  # seconds a part waits for a free machine
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 # A method is matched by name alone, so a name many classes share ("close") says nothing about whose it is.
@@ -260,8 +261,9 @@ def changed_test_support(base: str) -> list[str]:
 # A pytest plugin put in the test environment: one JSON row per test.
 _RECORDER = '''
 import json, os
-_state, _own = {}, []
+_state, _own, _root = {}, [], [""]
 def _write(name, outcome, detail=""):
+    name = name if outcome == "ended" else _root[0] + name
     with open(RESULTS, "a") as out:
         out.write(json.dumps([name, outcome, detail[:300]]) + "\\n")
 def pytest_runtest_logreport(report):
@@ -273,7 +275,9 @@ def pytest_runtest_logreport(report):
     if report.when == "teardown":
         _write(report.nodeid, *_state.pop(report.nodeid, ("passed", "")))
 def pytest_configure(config):
-    _own[:] = [os.getpid(), *(os.path.relpath(os.path.abspath(arg.split("::")[0]), config.rootpath) for arg in config.args)]
+    # Named from the repository, where pytest starts; a plugin with its own pytest.ini is another root.
+    _own[:] = [os.getpid(), *(os.path.relpath(arg.split("::")[0]) for arg in config.args)]
+    _root[0] = "" if (root := os.path.relpath(config.rootpath)) == "." else root + "/"
 def pytest_sessionfinish():
     if _own and _own[0] == os.getpid():  # not in a child that a test forked
         for name in _own[1:]:
@@ -309,7 +313,7 @@ def checkout(home: Path, ref: str) -> tuple[Path, dict[str, str]]:
 def unfinished(log: str, rows: dict[str, list[str]], ended: set[str]) -> dict[str, list[str]]:
     """A row for every file that was killed, crashed or left early, whatever its finished tests say: others never ran."""
     pieces = _FILE_OUTPUT.split(log.partition("=== Failure output ===")[2])[1:]
-    done = set(_FILE_DONE.findall(log))
+    done = {name for name, _ in _FILE_DONE.findall(log)}
     cut = done - ended | {name for name, output in zip(pieces[::2], pieces[1::2], strict=True) if name in done and _KILLED.search(output)}
     explained = {name.split("::")[0] for name, (outcome, _) in rows.items() if outcome == "failed"}
     cut |= set(_FILE_FAILED.findall(log)) - explained
@@ -337,7 +341,7 @@ def work(ref: str) -> int:
     lines = [json.loads(line) for line in read(results).splitlines()] if results.exists() else []
     rows = {name: [outcome, detail] for name, outcome, detail in lines if outcome != "ended"}
     rows |= unfinished(log, rows, {name for name, outcome, _ in lines if outcome == "ended"})
-    report = {"seconds": round(time.time() - started), "workers": workers, "exit": code, "files": sorted(set(_FILE_DONE.findall(log))),
+    report = {"seconds": round(time.time() - started), "workers": workers, "exit": code, "files": {name: float(wall) for name, wall in _FILE_DONE.findall(log)},
               "rows": rows, "tail": log[-1500:]}
     packed = base64.b64encode(gzip.compress(json.dumps(report).encode())).decode()
     for at in range(0, len(packed), 3000):
@@ -433,25 +437,40 @@ def verdict(rows: dict[str, list[str]], known: dict[str, str]) -> tuple[dict[str
     return dict(sorted(new.items())), sorted(name for name, why in known.items() if rows.get(name, [""])[0] == "passed" and not why.startswith(UNSTABLE))
 
 
-def record(base: str, ref: str, files: list[str], rows: dict[str, list[str]], shaky: dict[str, str], known: dict[str, str]) -> None:
+def record(base: str, ref: str, files: list[str], result: argparse.Namespace, known: dict[str, str]) -> None:
     """Write the list again. A file that hung only once is not listed: the entry would excuse every test in it."""
     failed = {name: why for name, why in known.items() if why.startswith(UNSTABLE) and "::" in name and name.split("::")[0] in files}
-    failed |= {name: known.get(name) or reason(detail) for name, (outcome, detail) in rows.items() if outcome == "failed" and name not in shaky}
-    failed |= {name: f"{UNSTABLE}, failed 1 of 2 runs" for name in shaky if "::" in name}
-    write(REPO / KNOWN, json.dumps({"base": base, "commit": ref, "known": dict(sorted(failed.items()))}, indent=1, ensure_ascii=False) + "\n")
+    failed |= {name: known.get(name) or reason(detail) for name, (outcome, detail) in result.rows.items()
+               if outcome == "failed" and name not in result.shaky}
+    failed |= {name: f"{UNSTABLE}, failed 1 of 2 runs" for name in result.shaky if "::" in name}
+    slow = {name: round(wall) for name, wall in sorted(result.walls.items()) if wall >= SLOW}
+    write(REPO / KNOWN, json.dumps({"base": base, "commit": ref, "known": dict(sorted(failed.items())), "slow": slow}, indent=1, ensure_ascii=False) + "\n")
     print(f"\nrecorded {len(failed)} known failures in {KNOWN}")
 
 
-def run_all(files: list[str], ref: str, args: argparse.Namespace, known: dict[str, str]) -> tuple[dict[str, list[str]], dict[str, str], dict[str, str], bool]:
-    """(rows, new failures, failures that did not repeat, whether every file has a result)."""
+def share_out(files: list[str], count: int, slow: dict[str, int]) -> list[list[str]]:
+    """``count`` parts of about the same time: the longest file first, each to the part with the least work."""
+    parts: list[list[str]] = [[] for _ in range(count)]
+    load = [0] * count
+    for name in sorted(files, key=lambda name: -slow.get(name, 0)):
+        at = load.index(min(load))
+        parts[at].append(name)
+        load[at] += slow.get(name, 5)  # about what the others take
+    return parts
+
+
+def run_all(files: list[str], ref: str, args: argparse.Namespace, known: dict[str, str], slow: dict[str, int]) -> argparse.Namespace:
+    """rows, new failures, shaky ones that did not repeat, the walls of the files, and whether every file has a result."""
     count = -(-len(files) // args.part_size)
+    shares = share_out(files, count, slow)
     out = args.out or Path.home() / ".cache/hermes-upstream-gate" / ref[:12]
     out.mkdir(parents=True, exist_ok=True)
-    plan = hashlib.sha256("\n".join([*files, read(Path(__file__))]).encode()).hexdigest()[:8]
+    plan = hashlib.sha256((json.dumps(shares) + read(Path(__file__))).encode()).hexdigest()[:8]
     rows: dict[str, list[str]] = {}
+    walls: dict[str, float] = {}
     lost, spent, started = [], 0, time.time()
     pool = concurrent.futures.ThreadPoolExecutor(args.jobs)
-    parts = {pool.submit(run_part, files[at::count], ref, out / f"{plan}-{at + 1}-of-{count}.json", args.hosts): at + 1 for at in range(count)}
+    parts = {pool.submit(run_part, share, ref, out / f"{plan}-{at}-of-{count}.json", args.hosts): at for at, share in enumerate(shares, 1)}
     for done in concurrent.futures.as_completed(parts):
         report = done.result()
         if report is None:
@@ -459,6 +478,7 @@ def run_all(files: list[str], ref: str, args: argparse.Namespace, known: dict[st
             print(f"part {parts[done]}/{count}: no result, see {out}", flush=True)
             continue
         rows |= report["rows"]
+        walls |= report["files"]
         spent += report["seconds"]
         print(f"part {parts[done]}/{count}: {len(report['rows'])} tests, {report['seconds']} s on {report['host']}, {report['workers']} workers", flush=True)
     new, _ = verdict(rows, known)
@@ -475,7 +495,7 @@ def run_all(files: list[str], ref: str, args: argparse.Namespace, known: dict[st
     print(f"\n{len(rows)} tests, {spent // 60} machine minutes, {round((time.time() - started) / 60)} minutes here")
     if lost:
         print(f"parts without a result: {sorted(lost)} (0 is the second run)")
-    return rows, new, shaky, not lost
+    return argparse.Namespace(rows=rows, new=new, shaky=shaky, walls=walls, complete=not lost)
 
 
 def options() -> argparse.Namespace:
@@ -503,6 +523,7 @@ def main() -> int:
     if sys.version_info < (3, 14):  # the sources it reads use 3.14 syntax
         os.execvp("uv", ["uv", "run", "-q", "--no-project", "--python", "3.14", __file__, *sys.argv[1:]])
     listed = json.loads(read(REPO / KNOWN)) if (REPO / KNOWN).exists() else {"base": "", "known": {}}
+    known = listed["known"]
     base = git("rev-parse", f"{args.base or listed['base']}^{{commit}}").strip()
     ref = git("rev-parse", "HEAD").strip()
     own, covering = select(base)
@@ -521,20 +542,20 @@ def main() -> int:
     if not git("branch", "-r", "--contains", ref).strip():
         print("\nNO VERDICT: push this commit first, the test machines clone it from GitHub")
         return 2
-    rows, new, shaky, complete = run_all(files, ref, args, listed["known"])
-    if passed := verdict(rows, listed["known"])[1]:
+    result = run_all(files, ref, args, known, listed.get("slow", {}))
+    if passed := verdict(result.rows, known)[1]:
         print(f"\n{len(passed)} known failures pass now; --record takes them off the list:", *passed, sep="\n  ")
-    for title, names in (("FAILED ONCE, then passed alone; look for a race, --record lists them as unstable", shaky), ("NEW failures", new)):
+    for title, names in (("FAILED ONCE, then passed alone; look for a race, --record lists them as unstable", result.shaky), ("NEW failures", result.new)):
         if names:
             print(f"\n{title} ({len(names)}):", *(f"{name}\n      {' '.join(detail.split())[:200]}" for name, detail in names.items()), sep="\n  ")
-    if not complete:
+    if not result.complete:
         print("\nINCOMPLETE: run the same command again, finished parts are kept.")
         return 2
     if args.record:
-        record(base, ref, files, rows, shaky, listed["known"])
+        record(base, ref, files, result, known)
         return 0
-    print("\nRED" if new else "\nGREEN: no new failures")
-    return 1 if new else 0
+    print("\nRED" if result.new else "\nGREEN: no new failures")
+    return 1 if result.new else 0
 
 
 def interrupted(signum, _frame) -> None:

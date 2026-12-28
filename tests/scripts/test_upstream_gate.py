@@ -104,7 +104,7 @@ def test_exit_code(repo, monkeypatch, tmp_path, capsys, outcome, lost, code):
     head = commit()
     subprocess.run(["git", "update-ref", "refs/remotes/origin/x", head], cwd=tmp_path, check=True)
     rows = {"tests/test_fork_own.py::test": [outcome, "boom"], "tests/test_old.py::test": ["failed", "known"]}
-    monkeypatch.setattr(gate, "run_part", lambda *a: None if lost else {"rows": rows, "seconds": 1, "workers": "1", "host": "boat"})
+    monkeypatch.setattr(gate, "run_part", lambda *a: None if lost else {"rows": rows, "files": {"tests/test_a.py": 40.2, "tests/test_b.py": 1.0}, "seconds": 1, "workers": "1", "host": "boat"})
     monkeypatch.setattr("sys.argv", ["upstream_gate.py", "--out", str(tmp_path / "out")])
     assert gate.main() == code
     assert ("test_fork_own.py::test" in capsys.readouterr().out) == (code == 1)
@@ -129,7 +129,7 @@ def test_no_selected_file_is_not_green(repo, monkeypatch, tmp_path):
 
 
 def _report(rows, files=("tests/test_a.py",), status=0):
-    report = {"rows": rows, "files": list(files), "exit": status, "tail": "the last lines"}
+    report = {"rows": rows, "files": dict.fromkeys(files, 1.0), "exit": status, "tail": "the last lines"}
     packed = base64.b64encode(gzip.compress(json.dumps(report).encode())).decode()
     return f"{gate.STARTED}\nRESULT {packed[:20]}\nRESULT {packed[20:]}\nRESULT-END\n"
 
@@ -235,13 +235,14 @@ def test_a_file_that_was_killed_is_a_failure_whatever_its_tests_say():
 ])
 def test_the_recorder_tells_a_finished_file_from_one_that_left(tmp_path, body, ended):
     (tmp_path / "upstream_gate_recorder.py").write_text(f"RESULTS = {str(tmp_path / 'out')!r}\n{gate._RECORDER}")
-    (tmp_path / "test_x.py").write_text(f"import os, sys\n\ndef test_first():\n    assert 0\n\ndef test_leaves():\n    {body}\n\ndef test_last():\n    pass\n")
+    (tmp_path / "plug").mkdir()  # a plugin can have its own pytest root
+    (tmp_path / "plug/test_x.py").write_text(f"import os, sys\n\ndef test_first():\n    assert 0\n\ndef test_leaves():\n    {body}\n\ndef test_last():\n    pass\n")
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST")} | {"PYTHONPATH": str(tmp_path)}
-    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "upstream_gate_recorder", "--rootdir", str(tmp_path), "test_x.py"],
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "upstream_gate_recorder", "--rootdir", str(tmp_path / "plug"), "plug/test_x.py"],
                    cwd=tmp_path, env=env, check=False, timeout=60, capture_output=True)
     rows = [json.loads(line) for line in (tmp_path / "out").read_text().splitlines()]
-    assert ["test_x.py::test_first", "failed"] == rows[0][:2]
-    assert (["test_x.py", "ended", ""] in rows) == ended
+    assert ["plug/test_x.py::test_first", "failed"] == rows[0][:2]
+    assert (["plug/test_x.py", "ended", ""] in rows) == ended
 
 
 def test_record_writes_todays_failures_and_keeps_the_unstable(repo, monkeypatch, tmp_path):
@@ -253,11 +254,12 @@ def test_record_writes_todays_failures_and_keeps_the_unstable(repo, monkeypatch,
     head = commit()
     subprocess.run(["git", "update-ref", "refs/remotes/origin/x", head], cwd=tmp_path, check=True)
     rows = {"tests/test_a.py::shaky": ["passed", ""], "fixed": ["passed", ""], "still": ["failed", "other"], "new": ["failed", "boom in\n  /var/tmp/run-1/x"]}
-    monkeypatch.setattr(gate, "run_part", lambda *a: {"rows": rows, "seconds": 1, "workers": "1", "host": "boat"})
+    monkeypatch.setattr(gate, "run_part", lambda *a: {"rows": rows, "files": {"tests/test_a.py": 40.2, "tests/test_b.py": 1.0}, "seconds": 1, "workers": "1", "host": "boat"})
     monkeypatch.setattr("sys.argv", ["upstream_gate.py", "--record", "--out", str(tmp_path / "out")])
     assert gate.main() == 0
     assert json.loads((tmp_path / gate.KNOWN).read_text()) == {
-        "base": base, "commit": head, "known": {"new": "boom in TEMP", "still": "reason", "tests/test_a.py::shaky": "unstable"}}
+        "base": base, "commit": head, "known": {"new": "boom in TEMP", "still": "reason", "tests/test_a.py::shaky": "unstable"},
+        "slow": {"tests/test_a.py": 40}}
 
 
 def test_a_failure_that_does_not_repeat_is_named_but_not_red(repo, monkeypatch, tmp_path, capsys):
@@ -273,7 +275,7 @@ def test_a_failure_that_does_not_repeat_is_named_but_not_red(repo, monkeypatch, 
 
     def run_part(files, ref, saved, hosts):
         asked.append(files)
-        return {"rows": second if "again" in saved.name else first, "seconds": 1, "workers": "1", "host": "boat"}
+        return {"rows": second if "again" in saved.name else first, "files": {}, "seconds": 1, "workers": "1", "host": "boat"}
 
     monkeypatch.setattr(gate, "run_part", run_part)
     monkeypatch.setattr("sys.argv", ["upstream_gate.py", "--base", base, "--out", str(tmp_path / "out")])
@@ -299,3 +301,10 @@ def test_a_file_that_hung_once_must_end_the_second_time():
     assert gate.settle(hung, {"a.py::one": ["passed", ""]}, {}) == ({}, hung)
     assert list(gate.settle(hung, {"a.py::one": ["passed", ""], "a.py": ["failed", "x"]}, {})[0]) == ["a.py"]
     assert list(gate.settle(hung, {}, {})[0]) == ["a.py"]
+
+
+def test_slow_files_are_spread_over_the_parts():
+    slow = {"a": 100, "b": 90, "c": 60, "d": 50}
+    parts = gate.share_out(list("xyabcdz"), 2, slow)
+    assert sorted("".join(name for part in parts for name in part)) == sorted("abcdxyz")
+    assert [[name for name in part if name in slow] for part in parts] == [["a", "d"], ["b", "c"]]
