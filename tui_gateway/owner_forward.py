@@ -131,8 +131,9 @@ def _payload_for(event_type: str, payload: Any) -> dict | None:
 
 class _Relay:
     def __init__(self, sid: str, session: dict, key: str, home: Path, endpoint, text: str, emit,
-                 submission: Submission | None = None, goal_resume: str | None = None):
-        self.goal_resume = goal_resume
+                 submission: Submission | None = None, goal_resume: str | None = None,
+                 display_kind: str | None = None):
+        self.goal_resume, self.display_kind = goal_resume, display_kind
         self.sid, self.session, self.key, self.home, self.text, self.emit = sid, session, key, home, text, emit
         self.endpoint, self.listed = endpoint, None
         self.admitted: Future = Future()
@@ -203,7 +204,9 @@ class _Relay:
         try:
             return await client.rpc("prompt.submit", session_id=target, text=self.text,
                                     submission_id=self.request_id,
-                                    **({"goal_resume": self.goal_resume} if self.goal_resume else {}))
+                                    **({"goal_resume": self.goal_resume} if self.goal_resume else {}),
+                                    # A page widget's prompt must not arrive as words the owner typed.
+                                    **({"display_kind": "hidden"} if self.display_kind == "hidden" else {}))
         except Exception as exc:
             # The owner names its refusal in ``data.reason``; ``message`` may be a display string.
             reason = exc.data.get("reason", str(exc)) if isinstance(exc, GatewayRPCError) else None
@@ -444,7 +447,7 @@ def forwarded_result(receipt: dict) -> dict:
 
 
 def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path | None = None,
-                   goal_resume: str | None = None) -> dict:
+                   goal_resume: str | None = None, display_kind: str | None = None) -> dict:
     """Admit ``text`` into the owner's FIFO for this session; the owner's receipt.
 
     Raises ``OwnerNotRunning`` when no gateway serves the home, ``OwnerUnavailable`` (or the
@@ -458,7 +461,7 @@ def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path 
     home = Path(home or session.get("profile_home") or server._hermes_home).resolve()
     submission = current_submission()
     relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit,
-                   submission=submission, goal_resume=goal_resume)
+                   submission=submission, goal_resume=goal_resume, display_kind=display_kind)
     from agent.memory_provider import spawn_context_thread
     spawn_context_thread(relay.run, name=f"owner-forward-{key[:24]}").start()
     try:

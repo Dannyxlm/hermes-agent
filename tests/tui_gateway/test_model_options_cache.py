@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hermes_cli.inventory import ConfigContext
 from tui_gateway import server
 
 
@@ -18,7 +19,7 @@ def options(monkeypatch, tmp_path):
     context = SimpleNamespace(current_provider="anthropic", current_model="sonnet")
     builds = []
     monkeypatch.setattr(server, "_profile_home", lambda name: homes.get(name))
-    monkeypatch.setattr(server, "_model_picker_context", lambda agent: context)
+    monkeypatch.setattr(server, "_model_picker_context", lambda agent: ConfigContext(context.current_provider, context.current_model, "", {}, []))
     cache = {}
     monkeypatch.setattr(server, "_MODEL_OPTIONS_CACHE", cache, raising=False)
 

@@ -99,10 +99,10 @@ def test_family_read_profile_cache_hits_isolates_and_invalidates(tmp_path):
 
 
 def test_model_options_invalidates_on_config_yaml_change_and_isolates_copies(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+    from hermes_cli.inventory import ConfigContext
     home = tmp_path / "profiles" / "work"
     home.mkdir(parents=True)
-    ctx = SimpleNamespace(current_provider="openai", current_model="gpt-5")
+    ctx = ConfigContext("openai", "gpt-5", "", {}, [])
     builds = []
     monkeypatch.setattr(server, "_profile_home", lambda name: home if name == "work" else None)
     monkeypatch.setattr(server, "_model_picker_context", lambda agent: ctx)
@@ -173,11 +173,11 @@ def test_git_probe_branch_uses_head_file_and_worktree_gitfile(tmp_path, monkeypa
 
 
 def test_model_options_stale_while_revalidate_returns_immediately_and_refreshes_bg(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+    from hermes_cli.inventory import ConfigContext
     import threading
     home = tmp_path / "profiles" / "swr"
     home.mkdir(parents=True)
-    ctx = SimpleNamespace(current_provider="openai", current_model="gpt-5")
+    ctx = ConfigContext("openai", "gpt-5", "", {}, [])
     builds = []
     refreshed = threading.Event()
     monkeypatch.setattr(server, "_profile_home", lambda name: home if name == "swr" else None)
