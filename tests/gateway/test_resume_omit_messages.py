@@ -201,6 +201,12 @@ async def _stored_list(authority, actor, ref):
     return reply
 
 
+async def _titled(authority, actor, ref, call):
+    """*call* finds *ref* by its title, as ``--resume <title>`` and the Bots roster do."""
+    authority.persistence.sessions.set_title(ref.session_id, 'Named chat')
+    return await call(_connection(authority, actor), ref, {'title': 'Named chat'})
+
+
 async def _subagent_list(authority, actor, ref):
     from gateway.session_ancillary import read
     return await read(_connection(authority, actor), ref, {'session_id': ref.session_id}, kind='subagents')
@@ -215,6 +221,8 @@ async def _reload_mcp(authority, actor, ref):
 @pytest.mark.parametrize('call', [
     pytest.param(lambda authority, actor, ref: _resume(authority, actor, ref, omit_messages=True), id='desktop-resume'),
     pytest.param(_resume, id='full-history-resume'),
+    pytest.param(lambda *a: _titled(*a, lambda conn, *p: conn.resume(*p)), id='titled-resume'),
+    pytest.param(lambda *a: _titled(*a, lambda conn, *p: conn.list_sessions(*p)), id='titled-lookup'),
     pytest.param(lambda authority, actor, ref: authority.attach(actor, ref, history=False), id='room-or-api-attach'),
     pytest.param(lambda authority, actor, ref: _connection(authority, actor).info(ref, {'session_id': ref.session_id}),
                  id='session-info'),

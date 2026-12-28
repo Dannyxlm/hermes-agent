@@ -921,7 +921,7 @@ class AuthorityConnection:
                 found = None  # its titled create moves the holder aside and mints the bound Bot Chat
             if found is None:
                 return {'sessions': [], 'scope': 'stored'}
-            row, root, session_id, resolved, served = await asyncio.to_thread(
+            row, root, session_id, resolved, served = await to_thread(
                 self._titled_rows, found, params['title'])
             return {'sessions': [{'session_id': found.session_id,
                                   'id': session_id,
@@ -1031,7 +1031,7 @@ class AuthorityConnection:
         # One claim can start and settle while a client is opening its session.
         for _ in range(3):
             generation = live.event_stream.execution.get('execution_generation') if live else None
-            result = await asyncio.to_thread(read, *args, **kwargs)
+            result = await to_thread(read, *args, **kwargs)
             check_resume(authority, ref, stamp)
             current = live.event_stream.execution.get('execution_generation') if live else None
             if current == generation:
@@ -1113,7 +1113,7 @@ class AuthorityConnection:
         from gateway.session_local_title import titled_tip
         from gateway.session_policy_refresh import refresh_settled
         for attempt in range(3):
-            tip, moved = await asyncio.to_thread(titled_tip, self.authority, title)
+            tip, moved = await to_thread(titled_tip, self.authority, title)
             if tip is None:
                 return None
             try:
@@ -1142,7 +1142,7 @@ class AuthorityConnection:
 
     async def _unadoptable_bot_chat(self, title):
         from gateway.session_bot import unadoptable_bot_chat
-        return await asyncio.to_thread(unadoptable_bot_chat, self.authority, self.actor, title)
+        return await to_thread(unadoptable_bot_chat, self.authority, self.actor, title)
 
     def _titled_rows(self, found, title):
         """Worker: ``(row, root, session_id, resolved, served)`` of a titled lookup."""
