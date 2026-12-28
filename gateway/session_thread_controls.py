@@ -5,6 +5,7 @@ only (``SessionEvents.read_then_lock``): a durable frame landing during the read
 the read stale and it is taken again, so the fences still hold at the instant the latches are written.
 """
 import asyncio
+import contextlib
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -215,3 +216,85 @@ def _interrupt(authority, actor, ref, generation, control):
             stamp_stop(agent, 'user_stop')
             request_hard_interrupt(agent)
         return authority._handle(ref)
+
+
+async def stop_turn(authority, actor, ref, generation, on_stopped=None):
+    """A Stop of the exact claim *generation* (``SessionAuthority.interrupt``): the handle as the Stop found it.
+    A caller cancelled mid-Stop still has it applied, and its queue hold armed."""
+    authority.authorize(actor, ref, 'session:control')
+    task = asyncio.create_task(_stop_turn(authority, actor, ref, generation, on_stopped))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+        raise
+
+
+async def _stop_turn(authority, actor, ref, generation, on_stopped):
+    """Decide on the owner loop, without ``claim_gate``: a claim's preflight or a compression holds that gate for
+    as long as it takes, and a Stop waiting behind it would find its generation gone. The agent call can block, so
+    it runs in a worker."""
+    live, sid = authority.sessions[ref.session_id], ref.session_id
+
+    def apply(handle):
+        _still_live(authority, actor, ref, live)
+        if handle.execution_generation != generation:
+            raise AuthorityRefusal('stale_generation')
+        if handle.execution_state != 'running':
+            return handle, None, None, False
+        if live.handed_off_generation == generation:
+            raise AuthorityRefusal('runtime_draining')
+        adopted_generation, agent = authority.adopted.get(sid, (None, None))
+        returned = authority._execution_returned(ref, generation)
+        # A returned turn's finished agent is not stopped, only the children it registered
+        # (background reviews, plugin forks), which can outlive its turn.
+        parent = agent if returned and adopted_generation == generation else None
+        if returned or adopted_generation != generation:
+            agent = None if returned else authority.agent(ref)
+            if not returned and not authority._runs_own_agent(ref):
+                # Accepted for this exact claim before its turn adopted an agent: whatever agent
+                # the turn adopts for this generation must not run the work as if no Stop arrived.
+                authority.pending_stops[sid] = generation
+        if agent is not None:
+            authority.delivered_stops[sid] = generation
+        # Read here: once the lock is released the turn's adoption may consume both latches.
+        stopped = generation in (authority.delivered_stops.get(sid), authority.pending_stops.get(sid))
+        return handle, agent, parent, stopped
+
+    handle, agent, parent, stopped = await _read_then_lock_async(live, lambda: authority._handle(ref), apply)
+    from gateway.run_plugin_injection import wake_background_wait
+    # A Stop never sits out a plugin turn's grace. Woken in the decision's own loop step, so a newer
+    # generation's wait, or a replacement one, never inherits the signal.
+    wake_background_wait(authority, ref, person_input=True)
+    # Started before anything below can fail: a hold error never skips the Stop.
+    delivery = None if agent is None and parent is None else asyncio.ensure_future(
+        asyncio.to_thread(_deliver_stop, authority, ref, live, generation, agent, parent))
+    try:
+        if on_stopped is not None:
+            on_stopped(stopped)  # same loop step: the queue hold is armed before a drain can claim the next row
+    finally:
+        if delivery is not None:
+            # No successor is claimed under a running delivery. Whoever already holds the gate keeps it: the
+            # Stop never waits for them, and ``control_handoff`` still fences adoption.
+            async with contextlib.nullcontext() if live.claim_gate.locked() else live.claim_gate:
+                await delivery
+    return handle
+
+
+def _deliver_stop(authority, ref, live, generation, agent, parent):
+    """Hard-cancel the turn a Stop named (aborts compression too). A successor that adopted the agent since the
+    decision is never hit; one adopting later waits on ``control_handoff`` and clears this Stop, whose latch is
+    therefore written again here."""
+    from agent.interrupt_compat import request_children_hard_interrupt, request_hard_interrupt, stamp_stop
+    with live.control_handoff:
+        with live.event_stream.lock:
+            adopted_generation = authority.adopted.get(ref.session_id, (None, None))[0]
+            if adopted_generation is not None and adopted_generation > generation:
+                return
+            if agent is not None:
+                authority.delivered_stops[ref.session_id] = generation
+        if agent is not None:
+            stamp_stop(agent, 'user_stop')
+            request_hard_interrupt(agent)
+        if parent is not None:
+            request_children_hard_interrupt(parent)

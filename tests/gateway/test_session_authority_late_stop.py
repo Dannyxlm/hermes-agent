@@ -62,3 +62,47 @@ async def test_a_stop_after_the_turn_finished_does_not_cancel_the_next_turn(tmp_
         wired.set()
         await asyncio.wait_for(authority.sessions['s'].task, 5)
         assert started['stopped-early'] is True
+
+
+@pytest.mark.asyncio
+async def test_a_stop_of_a_running_turn_does_not_wait_for_whoever_holds_the_claim_gate(tmp_path, monkeypatch):
+    """A compression can hold ``claim_gate`` for a whole summary: the Stop reaches the running agent at once."""
+    from gateway import session_finite
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    agent, running, finish = Agent(), asyncio.Event(), asyncio.Event()
+
+    async def execute(authority, ref, row):
+        _wire_turn_agent(authority, row['generation'], agent)
+        running.set()
+        await asyncio.wait_for(finish.wait(), 10)
+        return 'done'
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+
+    with db:
+        await _submit(authority, 'running')
+        await asyncio.wait_for(running.wait(), 5)
+        live = authority.sessions['s']
+        try:
+            async with live.claim_gate:
+                stop = asyncio.create_task(authority.interrupt(ACTOR, REF, authority._handle(REF).execution_generation))
+                done, _ = await asyncio.wait({stop}, timeout=5)
+            handle = await stop
+        finally:
+            finish.set()
+            await asyncio.wait_for(live.task, 5)
+        assert done, 'the Stop waited for the claim gate'
+        assert agent.interrupted and handle.execution_state == 'running'
+
+
+@pytest.mark.asyncio
+async def test_a_stop_fired_at_adoption_does_not_cancel_the_next_turn(tmp_path, monkeypatch):
+    """A turn that dies before its finalizer leaves the Stop its adoption fired on the cached agent."""
+    db, authority = _authority(tmp_path, monkeypatch)
+    agent = Agent()
+    with db:
+        authority.pending_stops['s'] = 1
+        authority.adopt_agent('s', 1, agent)
+        assert agent.interrupted and not authority.pending_stops
+        authority.adopt_agent('s', 2, agent)
+        assert not agent.interrupted
