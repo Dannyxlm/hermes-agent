@@ -120,11 +120,16 @@ def foreground_wait_can_be_handed_off() -> bool:
     no known reader for its completions."""
     from agent.delegation_context import is_delegated_child_process_context
     from gateway.session_context import get_session_env
+    from gateway.session_finite import current_continuation, is_finite_turn  # health: allow PLC0415 -- lazy like the imports above
     from tools.builtin.files.tracking import is_programmatic_read
     from tools.terminal_tool_background import has_interactive_surface, session_accepts_notify
     from utils import is_truthy_value
     if (is_delegated_child_process_context() or is_programmatic_read()
             or is_truthy_value(get_session_env("HERMES_CRON_SESSION", ""))):
+        return False
+    # A one-shot run takes its own completions before it ends, but has one bounded allowance for the whole
+    # turn (``terminal.oneshot_completion_wait_seconds``): a wait it may run itself must not spend that.
+    if is_finite_turn() and current_continuation().mode == "none":
         return False
     return has_interactive_surface() and session_accepts_notify() and _can_deliver_completion() and _enabled()
 
