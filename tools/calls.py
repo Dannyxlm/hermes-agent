@@ -394,6 +394,15 @@ def call_nested_tool(name: str, args: dict[str, object], scope: str) -> object:
     return result
 
 
+def _args_copy(args: Any) -> Any:
+    """A private copy to compare *args* with later. None, which equals no args, when they nest too deep to
+    copy: the policy then judges them again, and the tool itself refuses them with its reason."""
+    try:
+        return copy.deepcopy(args)
+    except RecursionError:
+        return None
+
+
 def _execute_tool(function_name: str, function_args: dict[str, Any], original_args: dict[str, Any], ids: CallIds,
                   *, user_task: Optional[str], enabled_tools: Optional[list[str]], skip_tool_execution_middleware: bool,
                   enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
@@ -433,12 +442,12 @@ def _execute_tool(function_name: str, function_args: dict[str, Any], original_ar
             if policy_blocks is not None:
                 policy_blocks.append(policy_block)
             return tool_error(policy_block)
-        policy_cleared[:] = [copy.deepcopy(args)]
+        policy_cleared[:] = [_args_copy(args)]
         return None
 
     def _dispatch(next_args: dict[str, Any]) -> Any:
         if tool_policy_checked:
-            policy_cleared[:] = [copy.deepcopy(next_args)]
+            policy_cleared[:] = [_args_copy(next_args)]
         if (refusal := _policy_refusal(next_args := coerce_tool_args(function_name, next_args))) is not None:
             return refusal
         if receipt := fenced_refusal(ids.session_id, function_name, next_args):
@@ -530,7 +539,7 @@ def handle_function_call(
     bridge catalog to this session's grant (None = unrestricted). tool_policy_checked: the agent
     loop already enforced ``approvals.tools`` on the final args (never forwarded to a bridged tool).
     """
-    received_args = copy.deepcopy(function_args)
+    received_args = _args_copy(function_args)
     function_args = coerce_tool_args(function_name, function_args)
     # The caller cleared the args it passed; a coercion rewrite here must be judged again.
     tool_policy_checked = tool_policy_checked and function_args == received_args
