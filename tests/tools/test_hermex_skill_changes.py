@@ -146,6 +146,26 @@ def test_undoing_a_batch_that_renamed_a_skill_restores_it(change_home, later_nam
     assert {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()} == original
 
 
+def test_undoing_a_rename_to_a_category_name_leaves_the_category_alone(change_home):
+    from tools.skill_manager_tool import skill_manage
+    neighbour = change_home / "skills/devops/other/SKILL.md"
+    neighbour.parent.mkdir(parents=True)
+    neighbour.write_text("---\nname: other\ndescription: Use for other.\n---\nKeep.\n")
+    assert mutate(action="create", content="---\nname: shown\ndescription: Use for proof.\n---\nBefore.\n")["success"]
+    initial = {item["change_id"] for item in result("skills.changes.list", session_id="chat")["items"]}
+    done = json.loads(skill_manage(action="", name="", session_id="chat", operations=[
+        {"action": "patch", "name": "shown", "old_string": "name: shown", "new_string": "name: devops"},
+        {"action": "write_file", "name": "devops", "file_path": "references/new.md", "file_content": "new"},
+    ]))
+    assert done["success"] is True, done
+    items = [i for i in result("skills.changes.list", session_id="chat")["items"] if i["change_id"] not in initial]
+    for n, item in enumerate(items):
+        decide(item, action=f"action-{n}")
+    assert len(items) == 1
+    assert "Keep." in neighbour.read_text()
+    assert "name: shown" in (change_home / "skills/proof/SKILL.md").read_text()
+
+
 def test_missing_blob_and_symlink_refuse_without_write(change_home):
     from tools import skill_ledger
     item = make_change()

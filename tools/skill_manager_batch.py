@@ -328,7 +328,7 @@ def _rollback(snapshots, results, folders, claims):
 _ADVISORY_KEYS = ("lint_warnings", "lint_hint")
 
 
-def _record_batch_changes(record, claims, ledger_before, ledger_complete, session_id):
+def _record_batch_changes(record, claims, ledger_before, ledger_complete, created, session_id):
     """One reviewable ledger row per folder the committed batch touched. Never look a name up again here: a name the
     batch gave an existing skill had no files before, so undoing its row would delete the whole skill."""
     recorded = set()
@@ -337,6 +337,10 @@ def _record_batch_changes(record, claims, ledger_before, ledger_complete, sessio
         if before is None:  # a failed capture is not an empty folder: undoing that row would delete untouched files
             continue
         if folder in recorded or not directory.is_dir():
+            continue
+        # A name with no skill before the batch points at the folder a create would use. Unless this batch created it,
+        # whatever is there (a category, stray files) is not the batch's work.
+        if not before and nm not in created:
             continue
         recorded.add(folder)
         with suppress(Exception):
@@ -489,7 +493,8 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 logger.warning("skill_manage batch rollback failed, snapshots kept at %s", snap_root)
             else:
                 shutil.rmtree(snap_root, ignore_errors=True)
-        _record_batch_changes(skill_ledger.record_mutation, claims, ledger_before, ledger_complete, session_id)
+        _record_batch_changes(skill_ledger.record_mutation, claims, ledger_before, ledger_complete, create_targets,
+                              session_id)
     # utf-8-sig + errors="replace": SKILL.md files are user-authored and sometimes carry a Notepad BOM or
     # stray non-UTF-8 bytes. Pinning UTF-8 with replacement keeps skill_view deterministic across platforms
     # — falling back to the machine locale (cp1252/GBK) would make the same skill render differently per
