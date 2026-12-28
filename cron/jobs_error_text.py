@@ -29,6 +29,13 @@ def sanitize_persisted_error(error: Optional[str]) -> Optional[str]:
     return text[:MAX_PERSISTED_ERROR_CHARS]
 
 
+def exception_text(exc: BaseException) -> str:
+    """``Type: message``, or the bare type for an exception without text (a timed-out RPC's
+    ``TimeoutError``), so a stored error always says what went wrong."""
+    text = str(exc).strip()
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
 def scrub_retained_stamps(job: dict) -> None:
     """Scrub, in place, the sticky stamps a run outcome keeps (``last_failure``, ``last_fire_error``).
 

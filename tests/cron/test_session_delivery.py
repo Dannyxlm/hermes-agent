@@ -160,6 +160,16 @@ def test_lost_submit_answer_is_ambiguous_and_never_replayed(owner_home, native_o
     assert len(native_owner.admissions) == 1
 
 
+def test_unverified_wake_names_the_exception_type(owner_home, native_owner, monkeypatch):
+    def store_timeout(*args):
+        raise TimeoutError
+
+    monkeypatch.setattr(session_delivery, "resolve_session", store_timeout)
+    error = session_delivery.deliver_to_session({"id": "toy", "execution_id": "first"}, "Gate ready", "release-chat")
+    assert "unverified: TimeoutError;" in error
+    assert native_owner.admissions == []
+
+
 def test_failure_suppression_is_durable_and_results_still_wake(owner_home, native_owner):
     home, _db = owner_home
     (home / "config.yaml").write_text("display: {suppress_warning_notifications: true}\n")

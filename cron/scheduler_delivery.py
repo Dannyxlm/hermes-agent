@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
+from cron.jobs_error_text import exception_text
 from cron.jobs_tristate import WRAP_TITLE
 from gateway.inbound_reply_context import (
     cron_reply_header, record_cron_delivery, recording_cron_delivery)
@@ -816,11 +817,10 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                          for_failure: bool = False) -> Optional[str]:
     """Admit job output to the target profile's authority as a real inbound Bot Chat turn.
 
-    None means the target's durable receipt is settled (or a failure notice was recorded as
-    ``suppressed`` — a durable disposition, never a send — and flagged on the job); anything
-    else is an explicit unverified status string so Optional[str] callers cannot misreport
-    admission as delivery. ``profile`` is ``""`` for the job's own profile. No second writer: a payload
-    nothing admitted is parked under its delivery id (``cron.bot_chat_legacy.park``) for a later tick.
+    None means the target's durable receipt is settled (or a failure notice was booked ``suppressed``,
+    a durable disposition and never a send, and flagged on the job); anything else is an unverified
+    status string, so callers cannot misreport admission as delivery. ``profile`` is ``""`` for the job's
+    own profile. A payload nothing admitted is parked (``cron.bot_chat_legacy.park``) for a later tick.
     """
     import uuid
     from cron.bot_chat_outcome import delivery_key
@@ -889,7 +889,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                   else receipt.get("error") or receipt.get("reason") or "not completed")
         return f"{target} {status} (receipt {key}): {detail}"
     except Exception as exc:
-        return f"bot-chat delivery to profile '{profile_label}' unverified: {exc}"
+        return f"bot-chat delivery to profile '{profile_label}' unverified: {exception_text(exc)}"
 
 
 def _normalize_deliver_value(deliver) -> str:

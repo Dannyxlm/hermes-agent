@@ -208,6 +208,17 @@ def test_dial_failure_before_the_send_is_parked_but_a_later_one_is_not(tmp_path,
     assert len(list(pending.glob("*.json"))) == 1
 
 
+def test_unanswered_send_names_the_exception_type(tmp_path, monkeypatch):
+    """A timed-out RPC raises ``TimeoutError`` with no text; the stored reason must not be blank."""
+    from bots import live_delivery as mailbox
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(mailbox, "find_canonical_live_owner", lambda home: {"session_id": "bot"})
+    monkeypatch.setattr(mailbox, "deliver_to_live_owner", mock.Mock(side_effect=TimeoutError()))
+    err = _deliver_to_bot_chat({"id": "j1", "name": "n", "execution_id": "r1"}, "the page", "")
+    assert err == "bot-chat delivery to profile '(own)' unverified: TimeoutError"
+
+
 def test_failure_notice_to_a_profile_hiding_warnings_is_suppressed_not_sent(tmp_path, monkeypatch):
     """A ``for_failure`` notice whose TARGET profile hides warning notifications is booked as a
     durable ``suppressed`` disposition (flagged on the job), never admitted to the owner; a
