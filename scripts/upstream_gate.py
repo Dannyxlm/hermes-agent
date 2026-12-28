@@ -320,7 +320,7 @@ def main() -> int:
     parser.add_argument("--record", action="store_true", help=f"write the failures of this run to {KNOWN}")
     parser.add_argument("--own-only", action="store_true", help="leave the covering group out")
     parser.add_argument("--part-size", type=int, default=250, help="test files per machine (default: 250)")
-    parser.add_argument("--jobs", type=int, default=2, help="machines at the same time (default: 2)")
+    parser.add_argument("--jobs", type=int, default=10, help="machines at the same time (default: 10; Boat starts at most 12 a minute)")
     parser.add_argument("--hosts", default="boat,colab", help="Linux machines of compute-run, tried in this order (default: boat,colab)")
     parser.add_argument("--out", type=Path, help="where finished parts are kept (default: ~/.cache/hermes-upstream-gate/COMMIT)")
     parser.add_argument("--work", metavar="REF", help=argparse.SUPPRESS)
