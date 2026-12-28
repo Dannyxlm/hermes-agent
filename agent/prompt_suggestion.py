@@ -40,6 +40,8 @@ _OUTCOME_ATTR = "_last_prompt_suggestion_outcome"
 _INTERACTIVE_ADMITTED_ATTR = "_prompt_suggestion_interactive_admitted"
 _RESTRICTED_TURN_ATTR = "_prompt_suggestion_restricted_turn"
 _interactive_admission_var: ContextVar[Optional[bool]] = ContextVar("prompt_suggestion_interactive", default=None)
+# Stricter than the line above: the profile's owner typed this whole turn (``session_operator.typed_by_owner``).
+_owner_typed_var: ContextVar[bool] = ContextVar("owner_typed_turn", default=False)
 _restricted_turn_var: ContextVar[bool] = ContextVar("prompt_suggestion_restricted", default=False)
 
 # Interactive composer surfaces (covers Desktop/CLI/TUI + Hermex Ava iOS legacy/local routes).
@@ -577,13 +579,16 @@ def _ineligible_turn(agent: Any) -> bool:
 
 
 def typed_by_viewer(agent: Any) -> bool:
-    """Whether a person typed this turn's message into their own app, Desktop or terminal chat, by positive proof from
-    admission: this turn's binding, or the mark the legacy server sets on the agent. No proof is no, the in-process
-    CLI included; so are messaging chats, bot-authored input, automations, voice, finite, helper and forked turns."""
-    if agent is None or _ineligible_turn(agent) or getattr(agent, "_turn_author", None):
+    """Whether the owner typed this turn's message into their own app, Desktop or terminal chat, by positive proof from
+    admission: the gateway's ``_owner_typed_var``, or the mark the legacy server sets on the agent. No proof is no, the
+    in-process CLI included; so are messaging chats, automations, voice, finite, helper, side and forked turns."""
+    if agent is None or _ineligible_turn(agent) or getattr(agent, "side_agent", False):
         return False
-    admitted = _interactive_admission_var.get()
-    return admitted is True or (admitted is None and getattr(agent, _INTERACTIVE_ADMITTED_ATTR, None) is True)
+    author = getattr(agent, "_turn_author", None) or {}
+    if _interactive_admission_var.get() is not None:
+        # The gateway names an author on every turn, the owner's included; it checked the row's own at admission.
+        return _owner_typed_var.get() and not author.get("is_bot")
+    return not author and getattr(agent, _INTERACTIVE_ADMITTED_ATTR, None) is True
 
 
 def score_previous_offer(agent: Any, messages: list[dict[str, Any]]) -> None:
