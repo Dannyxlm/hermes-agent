@@ -16,8 +16,10 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import psutil
@@ -1359,6 +1361,31 @@ class TestTimeoutProcessGroupKill:
         assert "may already have taken effect" in error
         assert error.index("Do not repeat") < error.index("timeout_s")
         assert "outcome is unknown" in error and "unchanged page" in error
+
+    @pytest.mark.platforms("posix")
+    def test_a_script_longer_than_the_generic_deadline_returns_its_output(self, tmp_path, monkeypatch):
+        """The executor cut a script at its own deadline although ``timeout_s`` allowed more: the output was
+        lost and the script kept driving the page behind the next call."""
+        from agent import tool_executor
+        from tools.registry import registry
+
+        cli = _fake_cli(tmp_path, "cat > /dev/null\nsleep 1\necho finished-late\n")
+        monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
+        monkeypatch.setattr(tool_executor, "_resolve_sequential_tool_timeout", lambda: 0.3)
+        monkeypatch.setattr(tool_executor, "_emit_terminal_post_tool_call", lambda agent, **kw: None)
+        monkeypatch.setattr(
+            tool_executor, "_run_agent_tool_execution_middleware",
+            lambda agent, *, function_name, function_args, **kw: tool_executor._ManagedToolResult(
+                result=registry.dispatch(function_name, function_args), args=function_args,
+                middleware_trace=[], blocked=False, dispatched=True))
+        agent = SimpleNamespace(_tool_worker_threads=set(), _tool_worker_threads_lock=threading.Lock(),
+                                _interrupt_requested=False, _touch_activity=lambda msg: None)
+
+        outcome = tool_executor._run_sequential_tool_execution_middleware(
+            agent, function_name="browser_exec", function_args={"code": "print(1)", "timeout_s": 60},
+            effective_task_id="t", tool_call_id="c1", execute=None)
+
+        assert "finished-late" in str(outcome.result)
 
     def test_post_kill_drain_is_bounded(self, monkeypatch):
         """If even the post-kill drain misses its deadline, give up instead of wedging."""
