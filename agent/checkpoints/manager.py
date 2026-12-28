@@ -385,9 +385,9 @@ def _keeps_paths_clean(name_status_z: str) -> bool:
 
 
 def _size_exceeds(path: str, cap_bytes: int) -> bool:
-    """The one size-cap predicate: an unstattable path is not claimed to be oversize."""
+    """The one size-cap predicate. An unstattable path is not oversize; nor is a link: Git stores its target's name."""
     try:
-        return os.stat(path).st_size > cap_bytes
+        return os.lstat(path).st_size > cap_bytes
     except OSError:
         return False
 
