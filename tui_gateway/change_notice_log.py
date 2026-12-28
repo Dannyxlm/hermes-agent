@@ -72,9 +72,13 @@ class ProfileSessionSig:
     # no change journal) and whether they are only the recent window of a larger store.
     revision: int | None = field(default=None, compare=False)
     truncated: bool = field(default=False, compare=False)
+    # The store's schema cookie read before that snapshot. It moves when a revision trigger is dropped or
+    # reinstalled and when a backup is restored in place: the journal cannot vouch for writes across either.
+    schema_cookie: int | None = field(default=None, compare=False)
 
     def inherit_baseline(self, prev: ProfileSessionSig) -> None:
         self.fingerprints, self.revision, self.truncated = prev.fingerprints, prev.revision, prev.truncated
+        self.schema_cookie = prev.schema_cookie
 
 
 def read_session_fingerprints(
@@ -95,6 +99,7 @@ def read_session_fingerprints(
 
 def seed_session_baseline(sig: ProfileSessionSig) -> None:
     """Populate ``sig``'s fingerprints, revision and overflow state from one snapshot (watcher seed)."""
+    sig.schema_cookie = read_store_revisions(sig.db_path)[2]
     window = None if sig.sig is None else _read_session_window(sig.db_path, ())
     sig.fingerprints = {} if sig.sig is None else None if window is None else window.rows
     sig.revision = None if window is None else window.revision
@@ -108,6 +113,7 @@ def _read_session_window(
     *,
     busy_timeout_s: float = 0.05,
     max_rows: int = MAX_TRACKED_ROWS,
+    baseline: Mapping[str, SessionFingerprint] | None = None,
 ) -> SessionChangeWindow | None:
     if db_path is None or not db_path.is_file():
         return SessionChangeWindow({}, {}, False)
@@ -118,7 +124,7 @@ def _read_session_window(
         with open_persistence_reader(db_path, patience_s=busy_timeout_s, record_init_error=False) as store:
             return store.maintenance.session_change_window(
                 max_rows=max_rows, named_ids=tracked_ids, since_revision=since_revision,
-                max_outside=MAX_DELTA_SESSION_IDS, busy_timeout_s=busy_timeout_s,
+                max_outside=MAX_DELTA_SESSION_IDS, busy_timeout_s=busy_timeout_s, baseline=baseline,
             )
     # ConfigBackendUnavailable is a SystemExit: the reader loads the profile's config, and a backend that
     # cannot serve it must read as unknown here, not end the shared watcher thread.
@@ -130,18 +136,6 @@ def _is_mtime_fallback(sig: Any) -> bool:
     return isinstance(sig, tuple) and len(sig) >= 1 and sig[0] == _MTIME_FALLBACK_TAG
 
 
-def _revision_cookie(sig: Any) -> int | None:
-    if (
-        isinstance(sig, tuple)
-        and len(sig) == 3
-        and sig[0] == "revision"
-        and isinstance(sig[2], tuple)
-        and len(sig[2]) == 2
-    ):
-        return sig[2][1]
-    return None
-
-
 def _requires_full_refresh(before: ProfileSessionSig | None, after: ProfileSessionSig | None) -> bool:
     if before is None or after is None:
         return True
@@ -150,8 +144,7 @@ def _requires_full_refresh(before: ProfileSessionSig | None, after: ProfileSessi
     # File swap (different inode after a previously existing DB) or SQLite backup() cookie change.
     if before.db_identity is not None and after.db_identity != before.db_identity:
         return True
-    before_cookie, after_cookie = _revision_cookie(before.sig), _revision_cookie(after.sig)
-    if before_cookie is not None and after_cookie is not None and before_cookie != after_cookie:
+    if None not in (before.schema_cookie, after.schema_cookie) and before.schema_cookie != after.schema_cookie:
         return True
     return before.fingerprints is None
 
@@ -303,28 +296,37 @@ def diff_profile_sessions(
     crosses the window size, or too many rows left the window, this falls back to a full refresh.
     """
     before_fps = before.fingerprints if before is not None else None
+    if after is not None:
+        after.schema_cookie = read_store_revisions(after.db_path)[2]
+    # Fingerprints of another file, or of a store restored in place, say nothing about this one.
+    same_store = not _requires_full_refresh(before, after)
+    journal_vouches = (
+        same_store and before is not None and after is not None
+        and before.schema_cookie is not None and after.schema_cookie is not None
+    )
     window = (
-        _read_session_window(after.db_path, before_fps or (), before.revision if before is not None else None)
+        _read_session_window(
+            after.db_path, before_fps or (), before.revision if before is not None else None,
+            baseline=before_fps if journal_vouches else None)
         if after is not None else None
     )
     if after is not None:
         after.fingerprints = None if window is None else window.rows
         after.revision = None if window is None else window.revision
         after.truncated = window is not None and window.overflow
+    # Read after the window: clients use these as a floor, so they must never be older than a row the notice names.
     revisions = read_store_revisions(after.db_path) if after is not None else (None, None, None)
 
     full_refresh = {"profile": profile, "full_refresh": True, "tree_changed": True}
     if (
-        _requires_full_refresh(before, after)
+        not same_store
         or window is None
         or window.outside is None
         or before is None
         or after is None
-        # A window only sees what the journal names, so both sides need a trigger-kept revision; entering or
-        # leaving the digest fallback (a missing trigger) cannot vouch for writes to older rows.
-        or (window.overflow and (
-            window.touched is None or _revision_cookie(before.sig) is None or _revision_cookie(after.sig) is None
-        ))
+        # A window only sees what the journal names, so both sides need a trigger-kept revision and the
+        # same schema; a span with a missing trigger cannot vouch for writes to older rows.
+        or (window.overflow and (window.touched is None or not journal_vouches))
         or window.overflow != before.truncated  # crossing the window size: the old baseline cannot vouch for it
     ):
         return _attach_revisions({**full_refresh, "seq": log.next_sessions_seq(profile)}, revisions)

@@ -902,7 +902,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                 digest.update(b"\0")
             return fields, digest.digest()
 
-    def session_change_window(self, *, max_rows: int, named_ids: Collection[str] = (), since_revision: Optional[int] = None, max_outside: int, busy_timeout_s: float = 0.05) -> Optional[SessionChangeWindow]:
+    def session_change_window(self, *, max_rows: int, named_ids: Collection[str] = (), since_revision: Optional[int] = None, max_outside: int, busy_timeout_s: float = 0.05, baseline: Optional[Mapping[str, SessionFingerprint]] = None) -> Optional[SessionChangeWindow]:
         if max_rows < 0 or max_outside < 0:
             raise ValueError("max_rows and max_outside must be non-negative")
         with translated(), self._store.holder()._read_ctx_with_timeout(busy_timeout_s) as conn:
@@ -914,7 +914,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                 if "id" not in available:
                     return None
                 fields = tuple(col for col in SESSION_PROJECTION_FIELDS if col in available)
-                return _change_window(conn, fields, available, named_ids, since_revision, max_rows, max_outside)
+                return _change_window(conn, fields, available, named_ids, since_revision, max_rows, max_outside, baseline)
             finally:
                 if own_snapshot and conn.in_transaction:
                     conn.rollback()
@@ -972,43 +972,79 @@ def _journaled_ids(conn: sqlite3.Connection, since: Optional[int], revision: Opt
     return frozenset(row[0] for row in rows) if len(rows) == revision - since else None
 
 
+class _FingerprintReader:
+    """Fingerprints of ``sessions`` rows on one connection."""
+
+    def __init__(self, conn: sqlite3.Connection, fields: tuple[str, ...], available: set[str]) -> None:
+        self._fields = fields
+        self._is_branch = (
+            "CASE WHEN json_valid(model_config) AND json_extract(model_config, '$._branched_from') IS NOT NULL THEN 1 ELSE 0 END"
+            if "model_config" in available else "0")
+        # Plain tuples: the pool's Row factory costs a conversion per row.
+        self._tuples = conn.cursor()
+        self._tuples.row_factory = None
+
+    def read(self, tail: str = "", params: Sequence[Any] = ()) -> dict[str, SessionFingerprint]:
+        """The rows of ``SELECT ... FROM sessions <tail>``."""
+        columns = f"{', '.join(self._fields)}, {self._is_branch}"
+        return session_fingerprints(
+            self._tuples.execute(f"SELECT {columns} FROM sessions {tail}", params), self._fields, branch_idx=len(self._fields))
+
+    def read_ids(self, ids: Sequence[str]) -> dict[str, SessionFingerprint]:
+        found: dict[str, SessionFingerprint] = {}
+        for chunk in _id_chunks(ids, _OUTSIDE_IDS_PER_QUERY):
+            found.update(self.read(f"WHERE id IN ({_placeholders(chunk)})", chunk))
+        return found
+
+    def refresh(
+        self, baseline: Mapping[str, SessionFingerprint], touched: Collection[str], tail: str = "", params: Sequence[Any] = (),
+    ) -> dict[str, SessionFingerprint]:
+        """``read(tail, params)``, reading only the rows that can differ from ``baseline``.
+
+        ``touched`` names every row whose projection fields changed since. The branch marker is the one input the
+        journal does not cover, so it is compared here. Both id lists come back in one row: SQLite builds them with
+        the GIL released, where fetching the rows takes and drops it once per row."""
+        ids, branch_ids = map(json.loads, self._tuples.execute(
+            "SELECT json_group_array(id), json_group_array(CASE WHEN is_branch THEN id END) "
+            f"FROM (SELECT id, {self._is_branch} AS is_branch FROM sessions {tail})", params).fetchone())
+        branches = frozenset(branch_ids)
+        rows: dict[str, SessionFingerprint] = {}
+        stale: list[str] = []
+        for sid in ids:
+            known = baseline.get(sid)
+            if known is None or sid in touched or known.is_branch != (sid in branches):
+                stale.append(sid)
+            else:
+                rows[sid] = known
+        rows.update(self.read_ids(stale))
+        return rows
+
+
 def _change_window(
     conn: sqlite3.Connection, fields: tuple[str, ...], available: set[str], named_ids: Collection[str],
-    since_revision: Optional[int], max_rows: int, max_outside: int,
+    since_revision: Optional[int], max_rows: int, max_outside: int, baseline: Optional[Mapping[str, SessionFingerprint]],
 ) -> Optional[SessionChangeWindow]:
-    has_branch_col = "model_config" in available
-    branch_expr = ", CASE WHEN json_valid(model_config) AND json_extract(model_config, '$._branched_from') IS NOT NULL THEN 1 ELSE 0 END" if has_branch_col else ""
-    branch_idx = len(fields) if has_branch_col else None
-    columns = ", ".join(fields) + branch_expr
     revision = _journal_revision(conn)
-    # Plain tuples for the fingerprinted reads: the pool's Row factory costs a conversion per row.
-    tuples = conn.cursor()
-    tuples.row_factory = None
+    touched = _journaled_ids(conn, since_revision, revision)
+    reader = _FingerprintReader(conn, fields, available)
+
+    def window(tail: str = "", params: Sequence[Any] = ()) -> dict[str, SessionFingerprint]:
+        if baseline is None or touched is None:
+            return reader.read(tail, params)
+        return reader.refresh(baseline, touched, tail, params)
+
     # Index-only existence probe at OFFSET max_rows: does the table outgrow the window?
     if conn.execute("SELECT 1 FROM sessions LIMIT 1 OFFSET ?", (max_rows,)).fetchone() is None:
-        return SessionChangeWindow(
-            session_fingerprints(tuples.execute(f"SELECT {columns} FROM sessions"), fields, branch_idx=branch_idx),
-            {}, False, revision,
-        )
+        return SessionChangeWindow(window(), {}, False, revision)
     if not {"last_activity_at", "started_at"} <= available:
         return None  # Legacy store without the activity index columns: no stable window to diff.
-    # Walks idx_sessions_effective_activity, so only the window's rows are read and hashed.
-    rows = session_fingerprints(tuples.execute(
-        f"SELECT {columns} FROM sessions ORDER BY COALESCE(last_activity_at, started_at) DESC, started_at DESC LIMIT ?",
-        (max_rows,),
-    ), fields, branch_idx=branch_idx)
+    # Walks idx_sessions_effective_activity, so only the window's rows are read.
+    rows = window("ORDER BY COALESCE(last_activity_at, started_at) DESC, started_at DESC LIMIT ?", (max_rows,))
     # A row that left the window is usually just older than newer activity, not deleted; a journaled
     # row outside it is a write the window cannot see.
-    touched = _journaled_ids(conn, since_revision, revision)
     missing = sorted({sid for sid in (*named_ids, *(touched or ())) if sid not in rows})
     if len(missing) > max_outside:
         return SessionChangeWindow(rows, None, True, revision, touched)
-    outside: dict[str, SessionFingerprint] = {}
-    for start in range(0, len(missing), _OUTSIDE_IDS_PER_QUERY):
-        chunk = missing[start:start + _OUTSIDE_IDS_PER_QUERY]
-        outside.update(session_fingerprints(tuples.execute(
-            f"SELECT {columns} FROM sessions WHERE id IN ({', '.join('?' * len(chunk))})", chunk,
-        ), fields, branch_idx=branch_idx))
-    return SessionChangeWindow(rows, outside, True, revision, touched)
+    return SessionChangeWindow(rows, reader.read_ids(missing), True, revision, touched)
 
 register_repository("maintenance", SQLiteSessionMaintenance)
