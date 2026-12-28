@@ -140,3 +140,22 @@ def test_activity_ties_go_to_the_newest_start(backend, scope_a):
     # CONTRACT: sessions tied on activity are windowed newest start first.
     assert sorted(_window(store, max_rows=1).rows) == ["third"]
     assert sorted(_window(store, max_rows=2).rows) == ["second", "third"]
+
+
+@pytest.mark.parametrize("max_rows", [3, 10_000])
+def test_a_baseline_never_changes_the_answer(backend, scope_a, max_rows):
+    store = backend.open(scope_a)
+    _seed(store, ["old1", "old2", "gone", "new1", "new2"])
+    base = _window(store, max_rows=max_rows)
+    store.sessions.set_title(SessionId("new2"), "renamed")
+    store.sessions.set_archived(SessionId("old1"), True)
+    store.sessions.delete(SessionId("gone"), media_root=MEDIA_ROOT)
+    store.sessions.create(NewSession(session_id=SessionId("added"), source="cli"))
+    store.sessions.touch_activity(SessionId("old2"), time.time() + 3600, description="busy", provenance="agent")
+    asked = {"max_rows": max_rows, "named_ids": tuple(base.rows), "since_revision": base.revision}
+    # CONTRACT: with an earlier window to start from, the answer is the one a full read gives.
+    wait_until(lambda: "old2" in _window(store, **asked).rows, timeout=5.0)
+    assert _window(store, **asked, baseline=base.rows) == _window(store, **asked)
+    # CONTRACT: also when the journal cannot vouch for the span.
+    unknown = {**asked, "since_revision": None}
+    assert _window(store, **unknown, baseline=base.rows) == _window(store, **unknown)

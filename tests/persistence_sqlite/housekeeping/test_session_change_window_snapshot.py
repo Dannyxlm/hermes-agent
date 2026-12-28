@@ -54,3 +54,26 @@ def test_a_commit_between_the_reads_is_not_seen(tmp_path, monkeypatch):
     assert after.rows["new2"] != before.rows["new2"]
     assert after.touched == frozenset({"old1", "old2", "new2"})
     assert sorted(after.outside) == ["old1", "old2"]
+
+
+@pytest.mark.parametrize("max_rows", [2, 100])
+def test_a_baseline_spares_the_rows_nothing_touched(tmp_path, max_rows):
+    """The change watcher asks on every write: reading and hashing the whole window each time starves other threads."""
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as store:
+        now = time.time()
+        for offset, sid in enumerate(("old", "quiet", "busy")):
+            store.sessions.create(NewSession(session_id=SessionId(sid), source="cli"))
+            store.sessions.touch_activity(SessionId(sid), now + offset, description="busy", provenance="agent")
+        maintenance = store.maintenance
+        base = maintenance.session_change_window(max_rows=max_rows, max_outside=64)
+        store.sessions.set_title(SessionId("busy"), "renamed")
+        asked = {"max_rows": max_rows, "max_outside": 64, "since_revision": base.revision, "baseline": base.rows}
+        after = maintenance.session_change_window(**asked)
+        assert after.rows["quiet"] is base.rows["quiet"]
+        assert after.rows["busy"] != base.rows["busy"]
+
+        # No revision trigger watches model_config, where a branch is marked.
+        with closing(sqlite3.connect(tmp_path / "state.db")) as other:
+            other.execute("""UPDATE sessions SET model_config = '{"_branched_from": "old"}' WHERE id = 'quiet'""")
+            other.commit()
+        assert maintenance.session_change_window(**asked).rows["quiet"].is_branch

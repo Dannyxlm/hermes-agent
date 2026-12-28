@@ -19,6 +19,10 @@ from tui_gateway import server
 from tui_gateway.change_notice_log import MAX_TRACKED_ROWS, ChangeNoticeLog, ProfileSessionSig, diff_profile_sessions
 
 
+# Attached to every notice from the store itself; ``test_change_watcher_scope.py`` pins them.
+_REVISIONS = ("list_revision", "structure_revision", "store_schema_cookie")
+
+
 class _Profile:
     """One real-schema store plus the watcher's last-broadcast baseline for it."""
 
@@ -39,7 +43,7 @@ class _Profile:
 
     def _sig(self) -> ProfileSessionSig:
         return ProfileSessionSig(
-            db_path=self.db, db_identity=server._db_identity(self.db), sig=server._session_rows_sig(self.db, None)[0],
+            db_path=self.db, db_identity=server._db_identity(self.db), sig=server._session_db_content_sig(self.db),
         )
 
     def write(self, *statements: str) -> None:
@@ -52,7 +56,7 @@ class _Profile:
         after = self._sig()
         payload = diff_profile_sessions("default", self.state, after, self.log)
         self.state = after
-        return payload
+        return payload and {key: value for key, value in payload.items() if key not in _REVISIONS}
 
 
 @pytest.fixture()
