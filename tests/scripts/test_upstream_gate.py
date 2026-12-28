@@ -136,9 +136,9 @@ def test_record_writes_todays_failures_and_keeps_the_unstable(repo, monkeypatch,
     write(gate.KNOWN, json.dumps({"base": base, "known": {"shaky": "unstable", "fixed": "x", "still": "reason", "gone": "unstable"}}))
     head = commit()
     subprocess.run(["git", "update-ref", "refs/remotes/origin/x", head], cwd=tmp_path, check=True)
-    rows = {"shaky": ["passed", ""], "fixed": ["passed", ""], "still": ["failed", "other"], "new": ["failed", "boom"]}
+    rows = {"shaky": ["passed", ""], "fixed": ["passed", ""], "still": ["failed", "other"], "new": ["failed", "boom in\n  /var/tmp/run-1/x"]}
     monkeypatch.setattr(gate, "run_part", lambda *a: {"rows": rows, "seconds": 1, "workers": "1", "host": "boat"})
     monkeypatch.setattr("sys.argv", ["upstream_gate.py", "--record", "--out", str(tmp_path / "out")])
     assert gate.main() == 0
     assert json.loads((tmp_path / gate.KNOWN).read_text()) == {
-        "base": base, "commit": head, "known": {"new": "boom", "shaky": "unstable", "still": "reason"}}
+        "base": base, "commit": head, "known": {"new": "boom in TEMP", "shaky": "unstable", "still": "reason"}}

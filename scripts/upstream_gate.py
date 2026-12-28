@@ -294,6 +294,11 @@ def run_part(files: list[str], ref: str, saved: Path, hosts: list[str]) -> dict 
     return report
 
 
+def reason(detail: str) -> str:
+    """One line of the failure for the list, without this run's temp paths."""
+    return re.sub(r"/(?:var/)?tmp/[^\s'\"]*", "TEMP", " ".join(detail.split()))[:120]
+
+
 def verdict(rows: dict[str, list[str]], known: dict[str, str]) -> tuple[dict[str, str], list[str]]:
     """(new failures with their message, known failures that passed now)."""
     new = {name: detail for name, (outcome, detail) in rows.items() if outcome == "failed" and name not in known}
@@ -356,7 +361,7 @@ def main() -> int:
         return 2
     if args.record:
         failed = {name: why for name, why in listed["known"].items() if why.startswith(UNSTABLE) and name in rows}
-        failed |= {name: listed["known"].get(name) or " ".join(detail.split())[:120] for name, (outcome, detail) in rows.items() if outcome == "failed"}
+        failed |= {name: listed["known"].get(name) or reason(detail) for name, (outcome, detail) in rows.items() if outcome == "failed"}
         failed = dict(sorted(failed.items()))
         write(REPO / KNOWN, json.dumps({"base": base, "commit": ref, "known": failed}, indent=1, ensure_ascii=False) + "\n")
         print(f"\nrecorded {len(failed)} known failures in {KNOWN}")
