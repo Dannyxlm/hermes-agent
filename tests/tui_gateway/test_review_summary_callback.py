@@ -11,6 +11,7 @@ transcript line.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -30,7 +31,8 @@ def server():
         "sys.modules",
         {
             "hermes_constants": MagicMock(
-                get_hermes_home=MagicMock(return_value="/tmp/hermes_test_review_summary"),
+                get_hermes_home=MagicMock(return_value=Path("/tmp/hermes_test_review_summary")),
+                assert_named_profile_home_live=MagicMock(),
                 get_process_hermes_home=_real_get_process_hermes_home,
             ),
             "hermes_cli.env_loader": MagicMock(),

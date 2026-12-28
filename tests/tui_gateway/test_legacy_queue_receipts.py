@@ -3,6 +3,7 @@ import pytest
 import threading
 from types import SimpleNamespace
 
+from agent.reply_quote import REPLY_METADATA_KEY
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
@@ -272,7 +273,9 @@ def test_dispatch_exception_is_unknown_without_waiting_for_backend_death(monkeyp
         try:
             _busy(session)
             accepted = server._handle_busy_submit('B', sid, session, 'B', None, queued=True)
-            later = server._handle_busy_submit('C', sid, session, 'C', None, queued=True, image_paths=[])
+            # A quote reply keeps its own turn; plain waiting prompts now drain together.
+            later = server._handle_busy_submit('C', sid, session, 'C', None, queued=True, image_paths=[],
+                                               display_metadata={REPLY_METADATA_KEY: {'text': 'quoted'}})
             session['running'] = False
 
             def ambiguous(*a, **k):

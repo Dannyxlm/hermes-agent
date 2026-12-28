@@ -166,7 +166,7 @@ def test_failed_preview_read_reselects_the_healthy_window(listing, monkeypatch, 
     url = ('/api/profiles/sessions/sidebar?recents_limit=1&messaging_limit=1' if sidebar
            else '/api/profiles/sessions?limit=2&offset=1&order=recent')
     data = client.get(url).json()
-    assert data['errors'] == [{'profile': 'other', 'error': 'preview busy'}]
+    assert data['errors'] == [{'profile': 'other', 'error': 'Could not read the session store. Check the server logs for details.'}]
     if sidebar:
         assert data['profiles_failed']['other']['retry']
         assert set(data['recents']['profiles_usage']) == {'default'}

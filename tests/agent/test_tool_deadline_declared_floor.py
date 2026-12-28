@@ -20,6 +20,7 @@ from agent.tool_executor import (
     _ToolTimeoutResult,
     _run_sequential_tool_execution_middleware,
 )
+from tools import browser_use_cli as bu_cli
 from tools.registry import registry
 
 
@@ -96,3 +97,14 @@ class TestSequentialRunnerHonoursTheFloor:
         result = _run(fake_agent, name, {}, monkeypatch, generic=0.3, work_seconds=1.0)
         assert not isinstance(result.result, _ToolTimeoutResult)
         assert result.result == "real result"
+
+
+class TestBrowserExecOutlivesTheGenericDeadline:
+    """``browser_exec`` offers ``timeout_s`` up to 1800, but declared no floor: a longer script was cut at the
+    generic deadline and its output dropped, while the script itself went on driving the page."""
+
+    @pytest.mark.parametrize("asked", [900, "900", bu_cli._MAX_TIMEOUT_S, bu_cli._MAX_TIMEOUT_S * 10, None])
+    def test_the_floor_covers_the_time_the_call_asked_for(self, asked):
+        args = {"code": "print(1)"} if asked is None else {"code": "print(1)", "timeout_s": asked}
+        budget = bu_cli._DEFAULT_TIMEOUT_S if asked is None else min(int(asked), bu_cli._MAX_TIMEOUT_S)
+        assert (registry.get_deadline_floor("browser_exec", args) or 0) >= budget

@@ -22,7 +22,7 @@ class _Checkpoints:
 def _agent(tmp_path):
     return SimpleNamespace(quiet_mode=True, verbose_logging=False, tool_progress_callback=None,
                            tool_start_callback=None, _checkpoint_mgr=_Checkpoints(), _current_tool=None,
-                           _touch_activity=lambda *_: None, log_prefix_chars=100)
+                           _touch_activity=lambda *_, **__: None, log_prefix_chars=100)
 
 
 @pytest.mark.parametrize("name,args", [

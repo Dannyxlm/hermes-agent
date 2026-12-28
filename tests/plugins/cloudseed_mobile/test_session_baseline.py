@@ -14,6 +14,8 @@ PNG = b'\x89PNG\r\n\x1a\n'
 @pytest.fixture(autouse=True)
 def _paths_exist(monkeypatch):
     monkeypatch.setattr(ix.DeliverablesIndex, '_exists', lambda self, row: True)
+    # One refresh must index every fixture session, however slow the machine is.
+    monkeypatch.setattr(ix, 'REFRESH_SECONDS', 60)
 
 
 class Fixture:

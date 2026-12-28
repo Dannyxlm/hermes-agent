@@ -188,7 +188,8 @@ class TestSkillManageBatch(unittest.TestCase):
         self.assertEqual(skill_usage.load_usage()["probe"]["patch_count"], 2)
         # Each committed step keeps its own rollback point.
         marker = Path(self.home, "skills", "probe", "SKILL.md")
-        for entry, step in zip(skill_ledger.list_entries("probe"), ("Step 2.", "Step 1."), strict=True):
+        steps = [e for e in skill_ledger.list_entries("probe") if e["action"] != "batch"]
+        for entry, step in zip(steps, ("Step 2.", "Step 1."), strict=True):
             self.assertTrue(skill_ledger.rollback_entry(entry["id"])[0])
             self.assertIn(step, marker.read_text(encoding="utf-8"))
 
@@ -203,7 +204,7 @@ class TestSkillManageBatch(unittest.TestCase):
         r = self._call("first", [rename, {"action": "write_file", "name": "alpha",
                                           "file_path": "references/note.md", "file_content": "later"}])
         self.assertTrue(r["success"], r)
-        entry, = skill_ledger.list_entries("first")
+        entry, = (e for e in skill_ledger.list_entries("first") if e["action"] != "batch")
         self.assertTrue(skill_ledger.rollback_entry(entry["id"])[0])
         self.assertIn("name: first", (folder / "SKILL.md").read_text(encoding="utf-8"))
         self.assertEqual(note.read_text(encoding="utf-8"), "later")
@@ -212,12 +213,12 @@ class TestSkillManageBatch(unittest.TestCase):
 
         def fail_first(*args, **kwargs):
             calls.append(args)
-            return None if len(calls) == 1 else capture(*args, **kwargs)
+            return None if len(calls) <= 2 else capture(*args, **kwargs)  # the batch's, then the op's
 
+        rows = skill_ledger.list_entries("first")
         with patch.object(skill_ledger, "capture_before", fail_first):
             self.assertTrue(self._call("first", [rename])["success"])
-        self.assertEqual([e["id"] for e in skill_ledger.list_entries("first") if e["action"] == "patch"],
-                         [entry["id"]])
+        self.assertEqual(skill_ledger.list_entries("first"), rows)
 
     def test_failed_batch_undoes_writes_made_through_a_new_display_name(self):
         folder = Path(self.home, "skills", "cat", "foo")

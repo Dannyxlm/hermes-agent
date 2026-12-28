@@ -27,9 +27,10 @@ def workspace(tmp_path, monkeypatch):
                  "_enable_gateway_prompts", "_seed_branch_row", "_seed_row", "_invalidate_gateway_caches"):
         monkeypatch.setattr(server, name, lambda *args, **kwargs: None)
     try:
-        with projects_db.connect_closing() as db, projects_db.connect_closing(worker / "projects.db") as worker_db:
+        with projects_db.connect_closing() as db, projects_db.connect_closing() as worker_db:
             projects_db.create_project(db, name="Launch project", folders=[str(cwd)])
-            worker_id = projects_db.create_project(worker_db, name="Worker project", folders=[str(cwd)])
+            worker_id = projects_db.create_project(
+                worker_db, name="Worker project", folders=[str(cwd)], profile="worker")
             yield {"source": "desktop", "cwd": str(cwd), "idempotency_key": "same"}, worker_db, worker_id
         assert get_hermes_home() == launch
     finally:
@@ -46,7 +47,7 @@ def test_worker_create_and_retry_see_current_worker_project(workspace):
     params, writer, project = workspace
     first = _request("session.create", **params, profile="worker")
     assert first["info"]["project"]["name"] == "Worker project"
-    assert projects_db.update_project(writer, project, name="Renamed")
+    assert projects_db.update_project(writer, project, name="Renamed", profile="worker")
     second = _request("session.create", **params, profile="worker")
     assert second["session_id"] == first["session_id"]
     assert second["info"]["project"]["name"] == "Renamed"

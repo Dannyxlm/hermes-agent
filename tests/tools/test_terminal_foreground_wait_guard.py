@@ -61,6 +61,62 @@ def test_long_sleep_is_not_run_and_the_named_call_works(chat, tmp_path):
         process_registry.kill_process(started["session_id"])
 
 
+@pytest.fixture
+def job():
+    """Start a background job as this chat would, and end whatever is left of it."""
+    from terminal_backends.process_registry import process_registry
+
+    started = []
+
+    def start(command, **args):
+        started.append(_terminal(command=command, background=True, **args)["session_id"])
+        return started[-1]
+
+    yield start
+    for session_id in started:
+        process_registry.kill_process(session_id)
+
+
+def test_refused_sleep_names_the_running_job_and_a_wait_that_ends_with_it(chat, job):
+    """The sleep guesses when the job ends; the named call returns the moment it does."""
+    job("true")  # ended: nothing to wait for
+    running = job("sleep 2; echo built")
+    refused = _terminal(command="sleep 300; tail -5 run.log", timeout=330)["error"]
+    call = re.search(r'process_manage\(action="(\w+)", session_id="(\w+)"\)', refused)
+    assert call and call[2] == running and refused.count("proc_") == 2
+
+    began = time.monotonic()
+    done = json.loads(model_tools.handle_function_call(
+        "process_manage", {"action": call[1], "session_id": call[2]}, task_id="wait-guard",
+        skip_pre_tool_call_hook=True, skip_tool_request_middleware=True, skip_tool_execution_middleware=True))
+    assert done["status"] == "exited" and "built" in done["output"]
+    assert time.monotonic() - began < 30
+
+
+def test_refused_sleep_beside_a_notifying_job_says_to_end_the_turn(chat, job):
+    running = job("sleep 30", notify=True)
+    refused = _terminal(command="sleep 300", timeout=330)["error"]
+    assert running in refused and "end your turn" in refused.split("Otherwise")[0]
+    assert "process_manage" not in refused
+
+
+def test_refused_sleep_never_names_another_conversations_job(chat, job):
+    job("sleep 30")
+    tokens = set_session_vars(platform="slack", chat_id="C2", session_key="other", session_id="other", cron_session="")
+    try:
+        assert "proc_" not in foreground_wait_guidance("sleep 300", 400, "other-task")
+        assert "proc_" not in foreground_wait_guidance("sleep 300", 400)
+    finally:
+        clear_session_vars(tokens)
+
+
+def test_subagent_is_told_of_its_own_jobs_only(chat, job):
+    job("sleep 30")
+    with delegated_child_context("child"):
+        assert "proc_" not in foreground_wait_guidance("sleep 300", 400, "child")
+        assert 'process_manage(action="wait"' in foreground_wait_guidance("sleep 300", 400, "wait-guard")
+
+
 @pytest.mark.parametrize("command", [
     "sleep 60",
     "sleep 1m; cat run.log",
