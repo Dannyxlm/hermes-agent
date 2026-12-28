@@ -23,22 +23,25 @@ def payment(host="first.test", total="$12.34"):
                         "checks": {"total_found": True, "over_limit": True}}}
 
 
-def payload(service):
-    return json.loads(pending_jobs(service)[-1]["payload"])
+def payload(service, request):
+    """The one alert waiting for this request. Every open request has its own, so the newest may be another's."""
+    alerts = [json.loads(job["payload"]) for job in pending_jobs(service)]
+    alert, = [a for a in alerts if a["hermex.destination"]["human_input"]["request_id"] == request["id"]]
+    return alert
 
 
 def test_payment_copy_and_primary_move_together(enrolled, push_service):
     sid, _, _ = enrolled
     first = ask(sid, "approval", payment())
     second = ask(sid, "approval", payment("second.test", "$56.78"))
-    before = payload(push_service)
+    before = payload(push_service, first)
     assert before["aps"]["alert"]["body"] == "Approve $12.34 at first.test? Fixture card ••1234 · 1 item"
     target = before["hermex.destination"]["human_input"]
     assert target["request_id"] == first["id"]
     assert set(target["allowed_actions"]) == {"open", "deny", "suggest"}
     assert "payment" not in target and "PRIVATE_COMMAND" not in json.dumps(before)
     assert server_requests.resolve_response({"id": first["id"], "result": {"choice": "deny"}})
-    after = payload(push_service)
+    after = payload(push_service, second)
     assert "second.test" in after["aps"]["alert"]["body"]
     assert after["hermex.destination"]["human_input"]["request_id"] == second["id"]
     server_requests.cancel(sid)
@@ -56,7 +59,7 @@ def test_payment_cannot_replace_earlier_question_or_secure_copy(enrolled, push_s
     sid, _, _ = enrolled
     first = ask(sid, method, params)
     ask(sid, "approval", payment())
-    result = payload(push_service)
+    result = payload(push_service, first)
     assert result["hermex.destination"]["human_input"]["request_id"] == first["id"]
     serialized = json.dumps(result)
     assert not any(value in serialized for value in (
