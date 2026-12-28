@@ -217,6 +217,8 @@ def test_mobile_snapshot_performs_zero_session_or_cursor_mutations(mobile_home, 
 
 def test_refresh_recent_empty_cron_preserves_cache_while_new_image_and_archive_update(multi_profile_indexed, monkeypatch):
     mobile_home, root = multi_profile_indexed
+    # The background refresh would hold the index just as refresh_recent asks for it.
+    monkeypatch.setattr(methods_files, '_schedule_refresh', lambda _server, _home, _index: False)
     links_index._QUERY_CACHE.clear()
     links_index._TOTALS_CACHE.clear()
     methods_files._ALL_PROFILES_CACHE.clear()

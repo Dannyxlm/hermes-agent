@@ -9278,6 +9278,10 @@ export interface ProjectsChangedPayload {
   broadcast_id?: string | null
   [key: string]: unknown
 }
+/** ``compute_host_detach.jittered_handoff_advisory``: a restart is coming and this client has no turn running; reconnect after ``reconnect_delay_ms``. */
+export interface RuntimeHandoffPayload {
+  reconnect_delay_ms: number
+}
 /** ``change_watcher._groups_changed_payload``: the rooms whose log, tasks or live status moved; absent when something process-wide moved (every open room re-reads). ``broadcast_id`` names one broadcast: the same frame reaches a window once per open socket, and a copy needs no second read. */
 export interface GroupsChangedPayload {
   room_ids?: string[] | null
@@ -10679,6 +10683,8 @@ export interface BackendGatewayEventMap {
   'request.updated': HumanInputUpdatedPayload
   /** Background review of the last turn finished. */
   'review.summary': ReviewSummaryPayload
+  /** The gateway hands its running work to the next one; an idle client reconnects after the given delay. */
+  'runtime.handoff': RuntimeHandoffPayload
   /** Persisted goal / loop / heartbeat state changed. */
   'session.control.update': SessionControlUpdatePayload
   /** Live session settings snapshot (``server._session_info``); also the ``info`` of create/resume/activate. */
@@ -10797,6 +10803,7 @@ export const GATEWAY_EVENT_TYPES = [
   'request.cancel',
   'request.updated',
   'review.summary',
+  'runtime.handoff',
   'session.control.update',
   'session.info',
   'session.reclaimed',

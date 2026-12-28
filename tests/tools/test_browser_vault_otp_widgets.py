@@ -312,6 +312,7 @@ def test_the_real_launcher_records_the_driven_tab(tmp_path):
         "    assert req == {'meta': 'current_tab'} and response_timeout <= 2.0\n"
         "    return {'targetId': 'T-CRM', 'url': 'https://crm.example.test/verify', 'title': 'x'}\n"
         "def current_tab(): return _send({'meta': 'current_tab'})\n")
+    (pkg / "admin.py").write_text("")
     (pkg / "run.py").write_text("import sys\nexec(sys.stdin.read())\n")
     out = tmp_path / "driven.json"
     out.write_text("")

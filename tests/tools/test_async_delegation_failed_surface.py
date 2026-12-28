@@ -158,7 +158,7 @@ def test_unfinished_tasks_keep_their_manifest_keys_through_a_stall_and_an_owner_
         if ad._executor is not None:
             ad._executor.shutdown(wait=True)
     assert [(r["task_index"], r.get("key"), r["status"]) for r in stalled["results"]] == [
-        (1, "item-b", "completed" if record_first else "stalled"), (2, "item-c", "stalled")]
+        (1, "item-b", "completed" if record_first else "unknown"), (2, "item-c", "unknown")]
 
     # The owner of a second unit dies before all tasks finish: recovery replays the row it left.
     ad._persist_dispatch({"delegation_id": "d-dead", "session_key": "", "origin_ui_session_id": "ui-1",

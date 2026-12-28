@@ -517,6 +517,8 @@ def _skill_match_names(entry: dict, local_root: Optional[Path]) -> set[str]:
 
 
 def _reject_ambiguous_skill(name: str) -> None:
+    from tools.skills_tool import recheck_skills_on_disk
+    recheck_skills_on_disk()  # a second folder added a moment ago must be seen, or the edit hits a guess
     local_root: Optional[Path] = None
     if "/" in name or "\\" in name:
         from tools.skill_manager_tool import _skills_dir

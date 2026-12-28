@@ -40,7 +40,9 @@ browser session persists across calls (open tabs, cookies, the current page),
 Python variables do not — every call starts a fresh interpreter. A per-session
 workspace directory (`$BH_AGENT_WORKSPACE`, also returned as `workspace`)
 survives between calls, so long extractions can append batches to a file and
-aggregate them at the end.
+aggregate them at the end. A call runs for up to `timeout_s` seconds (default
+300, max 1800), even past the generic per-tool deadline
+(`timeouts.tools.sequential_call`, 420 s).
 
 The helpers:
 

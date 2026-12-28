@@ -419,7 +419,7 @@ def test_no_checkpoint_preflight_in_a_hosted_scope(tmp_path):
     from agent.tool_executor import _ToolCallRef, _begin_tool_execution
     mgr = MagicMock(enabled=True)
     agent = SimpleNamespace(_checkpoint_mgr=mgr, quiet_mode=True, verbose_logging=False, tool_progress_callback=None,
-                            tool_start_callback=None, _touch_activity=lambda *_: None)
+                            tool_start_callback=None, _touch_activity=lambda *_, **__: None)
     with bind_state(A):
         _begin_tool_execution(agent, _ToolCallRef("write_file", {"path": str(tmp_path / "x")}, "t", "c", []), None)
         _begin_tool_execution(agent, _ToolCallRef("terminal", {"command": "rm -rf /w"}, "t", "c", []), None)

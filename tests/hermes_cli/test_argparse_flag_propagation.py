@@ -128,7 +128,7 @@ delegation:
             return {"stored_session_id": "stored"}
 
     @asynccontextmanager
-    async def connected():
+    async def connected(**_kwargs):
         yield Peer()
 
     async def rendered(self, query, *, oneshot):

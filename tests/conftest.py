@@ -27,6 +27,7 @@ import shutil
 import socket
 import socketserver
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -269,6 +270,7 @@ if not HOST_LOCK_DIR_AT_CONFTEST_IMPORT:
 # conftest (that is the repo root), and pytest fails a run that loads a
 # non-root conftest carrying ``pytest_plugins`` after startup (e.g. ``pytest .``).
 # Fixtures imported here register exactly as if they were defined here.
+from tests._fixtures.darwin_fd_scan import _darwin_scan_skips_older_processes  # autouse; registers here
 from tests._fixtures.env_filter import _BRIDGED_ENV_PREFIXES, _HERMES_BEHAVIORAL_VARS, _looks_like_credential
 from tests._fixtures.live_system_guard import (
     _GATEWAY_LOOKALIKE_MARK,
@@ -895,8 +897,23 @@ def _teardown_tui_server_sessions(mod) -> None:
     sessions = getattr(mod, "_sessions", None)
     if not isinstance(sessions, dict):
         return
-    for sid in list(sessions):
-        mod._close_session_by_id(sid, end_reason="test_cleanup")
+    for sid, session in list(sessions.items()):
+        with pytest.MonkeyPatch.context() as patch:
+            if _turn_can_never_settle(mod, session):
+                patch.setattr(mod, "_TURN_SETTLE_BEFORE_CLOSE_SECONDS", 0.0)
+            mod._close_session_by_id(sid, end_reason="test_cleanup")
+
+
+def _turn_can_never_settle(mod, session) -> bool:
+    """An isolated turn a test left on a stand-in compute host: only a child process reports its
+    end, so the close would wait out its whole grace (5 s) for nothing. A real child, and a turn
+    still running on a thread here, keep the grace."""
+    if not isinstance(session, dict) or not session.get("_compute_host_turn_id"):
+        return False
+    thread = session.get("_run_thread")
+    if (thread is not None and thread.is_alive()) or not mod._session_uses_compute_host(session):
+        return False
+    return not isinstance(getattr(mod._get_compute_host_supervisor(), "_proc", None), subprocess.Popen)
 
 
 @pytest.fixture(autouse=True)
@@ -919,7 +936,8 @@ def _reset_hosted_room_task_progress():
 def _reset_tui_gateway_server_state():
     mod = sys.modules.get(_TUI_SERVER_MODULE)
     snapshot = None
-    if mod is not None and hasattr(mod, "_methods") and hasattr(mod, "_cfg_cache"):
+    # A thread left by an earlier test may still be importing it; ``_real_stdout`` is the last of these to exist.
+    if mod is not None and hasattr(mod, "_methods") and hasattr(mod, "_real_stdout"):
         snapshot = {
             "methods": dict(mod._methods),
             "cfg": (mod._cfg_cache, mod._cfg_sig, mod._cfg_path),

@@ -25,7 +25,7 @@ def test_accepted_source_reaches_session_create(monkeypatch, source):
             return {"stored_session_id": "stored"}
 
     @asynccontextmanager
-    async def connected():
+    async def connected(**_kwargs):
         yield Peer()
 
     async def rendered(self, query, *, oneshot):

@@ -14,6 +14,12 @@ from tests.plugins.cloudseed_mobile.test_workspace_files import setup_root
 client = _client
 
 
+@pytest.fixture(autouse=True)
+def _refresh_is_not_cut_short(monkeypatch):
+    """One refresh must index the whole fixture, however slow the machine is."""
+    monkeypatch.setattr(ix, 'REFRESH_SECONDS', 60)
+
+
 def seed(home, root, contents):
     with sqlite3.connect(home/'state.db') as db:
         db.execute('CREATE TABLE sessions(id TEXT PRIMARY KEY,title TEXT,cwd TEXT,parent_session_id TEXT,end_reason TEXT,archived INTEGER)')

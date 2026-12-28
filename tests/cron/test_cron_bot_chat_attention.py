@@ -25,7 +25,7 @@ def _live(monkeypatch, tmp_path, seen, *, echo=True):
     from bots import live_delivery as mailbox
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
-    def fake_deliver(home, owner, message, *, delivery_id, notification_category="result"):
+    def fake_deliver(home, owner, message, *, delivery_id, notification_category="result", presentation=None):
         seen.append((message, notification_category))
         receipt = {"status": "settled", "message": message, "delivery_id": delivery_id}
         if echo and notification_category != "result":
@@ -70,7 +70,7 @@ def test_a_deferred_marked_round_drains_as_attention(tmp_path, monkeypatch):
     legacy.defer(keys[2], job, "[NEEDS YOU] crash notice", tmp_path, for_failure=True)
     admitted = {}
 
-    def fake_deliver(home, owner, message, *, delivery_id, notification_category="result"):
+    def fake_deliver(home, owner, message, *, delivery_id, notification_category="result", presentation=None):
         admitted[delivery_id] = notification_category
         return {"status": "queued", "message": message, "delivery_id": delivery_id}
 

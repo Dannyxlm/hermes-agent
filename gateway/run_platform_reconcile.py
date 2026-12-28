@@ -738,6 +738,8 @@ class GatewayPlatformReconcileMixin:
             # secondary (authorization and prompt rendering run before the agent-turn scope).
             self._wire_adapter_handlers(adapter)
             return adapter
+        if self._teardown_began():  # ty: ignore[missing-attribute]
+            return None  # not built because the gateway is stopping: nothing is wrong with the platform
         if platform.value in {m.value for m in Platform.__members__.values()}:
             logger.warning("No adapter available for %s", platform.value)
         else:
@@ -1080,8 +1082,9 @@ class GatewayPlatformReconcileMixin:
                                       claimed: dict, batch, *, among: Optional[set] = None) -> None:
         """Apply a named profile's loaded config *fresh*: publish it, retire what *wanted* (its
         :meth:`_secondary_wanted_prints`; None on a first serve, which has nothing to retire) no longer
-        covers, and stage what is missing into *batch* for the caller to connect. A failure releases what it
-        staged. *among*: only these platforms; the profile's others keep their config and adapters."""
+        covers, and stage what is missing into *batch* for the caller to connect. A failure, or a shutdown
+        that begins meanwhile, releases what it staged. *among*: only these platforms; the profile's others
+        keep their config and adapters."""
         from gateway.run_adapters_recovery import _StagedProfileAdapter
         configs = getattr(self, "_profile_configs", None)
         if configs is None:
@@ -1108,6 +1111,9 @@ class GatewayPlatformReconcileMixin:
                 adapter = await self._prepare_one_profile_platform(  # ty: ignore[missing-attribute]
                     profile_name, profile_home, platform, platform_config, multiplex, profile_map,
                     defer_install=batch.defer_installs)
+                if self._teardown_began():  # ty: ignore[missing-attribute]
+                    batch.rollback(self._release_secondary_claims, checkpoint)  # ty: ignore[missing-attribute]
+                    return
                 if adapter is not None:
                     self._stage_or_defer_adapter(  # ty: ignore[missing-attribute]
                         _StagedProfileAdapter(profile_name, profile_home, platform, adapter), claimed, batch)
