@@ -56,9 +56,10 @@ def build_lab(home: Path, port: int):
 
     from fastapi import FastAPI, HTTPException, Request
     from fastapi.responses import JSONResponse
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from hermes_cli import web_server
     from hermes_cli.dashboard_auth import clear_providers, register_provider
+    from tests.fixtures.storage_seed import seed_messages, seed_session
     from tests.hermes_cli.conftest_dashboard_auth import StubAuthProvider
     from tests.tui_gateway.test_hosted_room_service import _FakeRPC
     from tui_gateway import server, methods_groups, git_probe
@@ -74,12 +75,12 @@ def build_lab(home: Path, port: int):
             "ui_meta": {"hermes-bots": {"title": name, "color": color,
                 "description": "Protocol lab fixture. Local synthetic responses."}},
         }), encoding="utf-8")
-        with SessionDB(db_path=path / "state.db") as db:
-            key = f"fixture-{profile}-canonical"
-            db.create_session(key, "desktop")
-            db._conn.execute("UPDATE sessions SET title='Bot Chat' WHERE id=?", (key,))
-            db.append_message(key, "user", f"[Fixture] Welcome, {name}. This is a disposable protocol lab.")
-            db.append_message(key, "assistant", f"[Fixture] {name} is ready. This transcript is synthetic.")
+        with open_persistence(profile_scope(home=path)) as store:
+            key = seed_session(store, f"fixture-{profile}-canonical", "desktop", title="Bot Chat")
+            seed_messages(
+                store, key,
+                {"role": "user", "content": f"[Fixture] Welcome, {name}. This is a disposable protocol lab."},
+                {"role": "assistant", "content": f"[Fixture] {name} is ready. This transcript is synthetic."})
 
     server._hermes_home = home
     for name in ("_ensure_skin_watcher", "_start_backend_heartbeat_refresher",
@@ -95,10 +96,10 @@ def build_lab(home: Path, port: int):
     def fixture_turn(rid, sid, session, text, **kwargs):
         # The production admission/queue/scope path already ran; only inference is fake.
         with session["history_lock"]:
-            with server._session_db(session) as db:
-                db.append_message(session["session_key"], "user", text)
-                response = f"[Fixture] Received: {text}"
-                db.append_message(session["session_key"], "assistant", response)
+            response = f"[Fixture] Received: {text}"
+            with open_persistence(profile_scope(home=session.get("profile_home") or home)) as store:
+                seed_messages(store, session["session_key"], {"role": "user", "content": text},
+                              {"role": "assistant", "content": response})
             session["history"].extend([{"role": "user", "content": text},
                                        {"role": "assistant", "content": response}])
             session["running"] = False
@@ -115,7 +116,7 @@ def build_lab(home: Path, port: int):
             on_terminal({"status": "settled", "text": f"[Fixture] {profile} received the room message."})
             return {"accepted": True}
 
-    service = HostedRoomService(server, db_path=home / "shared-state.db")
+    service = HostedRoomService(server, store=open_persistence(profile_scope(home=home)))
     service.rpc = FixtureRPC()
     service.runtime.rpc = service.rpc
     methods_groups._service = service
