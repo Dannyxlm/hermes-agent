@@ -817,7 +817,7 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
             why = "an image cannot join its queue, so it was removed from this message"
     else:
         try:
-            receipt = owner_forward.forward_prompt(sid, session, text, goal_resume=params.get("goal_resume"))
+            receipt = owner_forward.forward_prompt(sid, session, text, goal_resume=params.get("goal_resume"), display_kind=params.get("display_kind"))
         except owner_forward.OwnerNotRunning:
             return not_owned  # no gateway runs the ledger's work: it will not end on its own
         except owner_forward.OwnerUnconfirmed:
@@ -1220,7 +1220,7 @@ def _dispatch_admitted_submit(
         hosted_terminal_callback is None
         and turn_author is None
         and display_kind != "hidden"
-        and not params.get("voice_turn")
+        and not (params.get("voice_turn") or params.get("voice_aside") or params.get("surface") == "voice-live")
         and session.get("_hosted_room_task") is None
     )
     if turn_isolation:
