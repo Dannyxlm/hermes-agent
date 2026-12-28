@@ -13,8 +13,9 @@ It runs two groups:
 
 The sample is not proof that upstream's tests pass on our code. It leaves out upstream tests that reach changed code
 only through other code, that use a changed method whose name more than three classes share ("close", "send") or a plain
-class attribute, or that need Docker or outside services; and all JavaScript and TypeScript tests. Changed test support (``tests/conftest.py``)
-applies to files that are not run; the output names it.
+class attribute, or that need Docker or outside services; tests of code this fork deleted, or of changed data files and
+shell scripts; and all JavaScript and TypeScript tests. Changed test support (``tests/conftest.py``) applies to files that
+are not run; the output names it. A listed test is excused by name, also when it fails for another reason than before.
 
 The parts run at the same time on Linux machines from ``compute-run``, never on GitHub's paid minutes. Each part clones
 the pushed commit into a throwaway home. Finished parts are kept under ``--out``, so the same command after a lost
@@ -60,6 +61,7 @@ _KILLED = re.compile(r"\A\s*\((?:\d+s exceeded|interpreter crashed)|^\(pytest ch
 UNFINISHED = "the file did not finish"
 STARTED = "GATE-PART-STARTED"  # without it in the output the machine never ran the part
 HOSTS = ("boat", "colab")  # Linux, and never the machine that serves Hermes
+NOT_LOADED = "does not load"  # how the recorder starts the reason of a file that fails to import
 UNSTABLE = "unstable"  # a known failure whose reason starts with this may pass and stays on the list
 LIMIT = 3400  # seconds one part may run (Boat stops at 3600)
 SLOW = 15  # seconds from which the list keeps a file's time, to give every part as much work
@@ -402,7 +404,9 @@ def run_part(files: list[str], ref: str, saved: Path, hosts: list[str]) -> dict 
             if _stopping.is_set():
                 return None
             if report and not (problem := incomplete(report, files)):
-                write(saved, json.dumps(report | {"host": host}))
+                whole = saved.with_suffix(".tmp")
+                write(whole, json.dumps(report | {"host": host}))
+                whole.replace(saved)  # an interrupted write must not leave half a part
                 return report | {"host": host}
             if report:
                 print(f"{saved.stem} on {host}: {problem}", flush=True)
@@ -433,7 +437,9 @@ def reason(detail: str) -> str:
 
 def verdict(rows: dict[str, list[str]], known: dict[str, str]) -> tuple[dict[str, str], list[str]]:
     """(new failures with their message, known failures that passed now)."""
-    new = {name: detail for name, (outcome, detail) in rows.items() if outcome == "failed" and name not in known}
+    # A listed file that hangs still loads: its entry does not excuse a file that no longer does.
+    new = {name: detail for name, (outcome, detail) in rows.items()
+           if outcome == "failed" and (name not in known or detail.startswith(NOT_LOADED) and not known[name].startswith(NOT_LOADED))}
     return dict(sorted(new.items())), sorted(name for name, why in known.items() if rows.get(name, [""])[0] == "passed" and not why.startswith(UNSTABLE))
 
 
@@ -465,7 +471,7 @@ def run_all(files: list[str], ref: str, args: argparse.Namespace, known: dict[st
     shares = share_out(files, count, slow)
     out = args.out or Path.home() / ".cache/hermes-upstream-gate" / ref[:12]
     out.mkdir(parents=True, exist_ok=True)
-    plan = hashlib.sha256((json.dumps(shares) + read(Path(__file__))).encode()).hexdigest()[:8]
+    plan = hashlib.sha256((ref + json.dumps(shares) + read(Path(__file__))).encode()).hexdigest()[:8]
     rows: dict[str, list[str]] = {}
     walls: dict[str, float] = {}
     lost, spent, started = [], 0, time.time()
@@ -542,12 +548,16 @@ def main() -> int:
     if not git("branch", "-r", "--contains", ref).strip():
         print("\nNO VERDICT: push this commit first, the test machines clone it from GitHub")
         return 2
+    if git("status", "--porcelain", "--untracked-files=no").strip():
+        print("uncommitted changes here are NOT tested: the machines run the pushed commit", flush=True)
     result = run_all(files, ref, args, known, listed.get("slow", {}))
     if passed := verdict(result.rows, known)[1]:
         print(f"\n{len(passed)} known failures pass now; --record takes them off the list:", *passed, sep="\n  ")
     for title, names in (("FAILED ONCE, then passed alone; look for a race, --record lists them as unstable", result.shaky), ("NEW failures", result.new)):
         if names:
             print(f"\n{title} ({len(names)}):", *(f"{name}\n      {' '.join(detail.split())[:200]}" for name, detail in names.items()), sep="\n  ")
+    if cut := sorted(name for name in known if name in files and result.rows.get(name, [""])[0] == "failed"):
+        print(f"\n{len(cut)} listed files never finish, so NOT every test in them ran:", *cut, sep="\n  ")
     if not result.complete:
         print("\nINCOMPLETE: run the same command again, finished parts are kept.")
         return 2
@@ -573,6 +583,6 @@ def leave(status: int) -> None:
 
 
 if __name__ == "__main__":
-    for number in (signal.SIGINT, signal.SIGTERM):
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, interrupted)
     sys.exit(main())

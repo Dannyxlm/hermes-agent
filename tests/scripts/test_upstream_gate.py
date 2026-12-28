@@ -95,6 +95,32 @@ def test_only_a_failure_outside_the_list_is_new():
     assert gate.verdict(rows, known) == ({"b": "boom"}, ["c"])
 
 
+def test_a_listed_hang_does_not_excuse_a_file_that_no_longer_loads():
+    known = {"tests/test_a.py": gate.UNFINISHED, "tests/test_b.py": f"{gate.NOT_LOADED}: ImportError"}
+    broken = ["failed", f"{gate.NOT_LOADED}: ImportError"]
+    assert f'"{gate.NOT_LOADED}: "' in gate._RECORDER
+    assert list(gate.verdict({"tests/test_a.py": broken, "tests/test_b.py": broken}, known)[0]) == ["tests/test_a.py"]
+    assert gate.verdict({"tests/test_a.py": ["failed", gate.UNFINISHED]}, known)[0] == {}
+
+
+def test_green_names_listed_files_that_never_finish_and_another_commit_starts_over(repo, monkeypatch, tmp_path, capsys):
+    commit, write = repo
+    base = commit()
+    name = "tests/test_fork_own.py"
+    write(name, "def test():\n    pass\n")
+    write(gate.KNOWN, json.dumps({"base": base, "known": {name: gate.UNFINISHED}}))
+    saved = []
+    report = {"rows": {name: ["failed", gate.UNFINISHED]}, "files": {name: 600.0}, "seconds": 1, "workers": "1", "host": "boat"}
+    monkeypatch.setattr(gate, "run_part", lambda files, ref, at, hosts: saved.append(at) or report)
+    monkeypatch.setattr("sys.argv", ["upstream_gate.py", "--out", str(tmp_path / "out")])
+    for change in ("a = 1\n", "a = 2\n"):
+        write("later.py", change)
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/x", commit()], cwd=tmp_path, check=True)
+        assert gate.main() == 0
+        assert "NOT every test in them ran" in (out := capsys.readouterr().out) and name in out
+    assert saved[0] != saved[1]
+
+
 @pytest.mark.parametrize("outcome, lost, code", [("passed", False, 0), ("failed", False, 1), ("passed", True, 2)])
 def test_exit_code(repo, monkeypatch, tmp_path, capsys, outcome, lost, code):
     commit, write = repo
