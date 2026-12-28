@@ -6,6 +6,7 @@ run, a ``local_automation_v1`` completion, a native automation envelope) has nob
 settles ``interrupted`` (never replayed), the transcript gets a notice, and the FIFO moves on.
 Real ``SessionStore`` SQLite, two real owner epochs; no store monkeypatching.
 """
+import json
 import logging
 import queue
 from types import SimpleNamespace
@@ -93,6 +94,35 @@ async def _webhook_head(authority, _actor, _ref):
     return row.admission_id
 
 
+def _wake_record(home, name, *, age_s=0.0, content='check the build'):
+    """What the scheduler saves (``bot_chat_legacy.defer``, then the claim) before it submits a wake."""
+    from cron.bot_chat_legacy import _pending_path, defer
+    from cron.session_delivery import _delivery_key, wake_message
+    job = {'id': name, 'name': name, 'execution_id': 'run-' + name}
+    key = _delivery_key(home, job, 's', False)
+    record = defer(key, job, content, home, for_failure=False, session_id='s')
+    record.update(status='claimed', target_session_id='s', sequence=record['sequence'] - int(age_s * 1e9))
+    _pending_path(key).write_text(json.dumps(record))
+    return 'cron-session:' + key, {'text': wake_message(job, content), 'finite': True}
+
+
+async def _wake_head(authority, actor, ref):
+    request_id, payload = _wake_record(authority.persistence.scope.profile_dir, 'head')
+    return (await authority.submit(actor, Submission(request_id, ref, payload, 'queue'))).admission_id
+
+
+async def _typed_wake_id_head(authority, actor, ref):
+    # A client that borrows a real wake's id for its own words is still a person's turn.
+    request_id, _payload = _wake_record(authority.persistence.scope.profile_dir, 'head')
+    return (await authority.submit(actor, Submission(
+        request_id, ref, {'text': 'HEAD', 'finite': True}, 'queue'))).admission_id
+
+
+async def _unrecorded_wake_id_head(authority, actor, ref):
+    return (await authority.submit(actor, Submission(
+        'cron-session:' + 'a' * 64, ref, {'text': 'HEAD', 'finite': True}, 'queue'))).admission_id
+
+
 async def _person_head(authority, actor, ref):
     receipt = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD'}, 'queue'))
     return receipt.admission_id
@@ -103,8 +133,8 @@ def _statuses(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('admit_head', [_automation_head, _cron_head, _webhook_head],
-                         ids=['local_automation_v1', 'cron', 'webhook_delivery'])
+@pytest.mark.parametrize('admit_head', [_automation_head, _cron_head, _webhook_head, _wake_head],
+                         ids=['local_automation_v1', 'cron', 'webhook_delivery', 'scheduled_wake'])
 async def test_unknown_automation_settles_interrupted_and_fifo_moves_on(tmp_path, monkeypatch, caplog, admit_head):
     executed = []
     with caplog.at_level(logging.WARNING):
@@ -128,10 +158,12 @@ async def test_unknown_automation_settles_interrupted_and_fifo_moves_on(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_persons_unknown_turn_still_pauses_the_fifo(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize('admit_head', [_person_head, _typed_wake_id_head, _unrecorded_wake_id_head],
+                         ids=['typed', 'typed_with_a_wakes_id', 'wake_id_without_a_record'])
+async def test_a_persons_unknown_turn_still_pauses_the_fifo(tmp_path, monkeypatch, caplog, admit_head):
     executed = []
     with caplog.at_level(logging.WARNING):
-        store, authority, head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _person_head)
+        store, authority, head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, admit_head)
     try:
         # Boot names the barrier even before any route or adapter recovers to send a pause notice.
         warnings = [r.getMessage() for r in caplog.records if 'unknown_execution' in r.getMessage()]
@@ -143,6 +175,59 @@ async def test_a_persons_unknown_turn_still_pauses_the_fifo(tmp_path, monkeypatc
         await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain paused')
         assert executed == []
         assert _statuses(authority.persistence)[follower_id] == ('queued', None)
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('admit_head', [_wake_head, _person_head], ids=['behind_a_wake', 'behind_a_person'])
+async def test_a_wake_that_waited_days_behind_a_lost_turn_is_cancelled_not_run(tmp_path, monkeypatch, admit_head):
+    """Clearing the lost turn runs its queue: a recent wake still runs, a days-old one never does."""
+    from gateway.slash_commands_session import discard_lost_turns
+    executed, wakes = [], {}
+
+    async def head_then_wakes(authority, actor, ref):
+        head_id = await admit_head(authority, actor, ref)
+        for name, age_s in (('old', 3 * 86400), ('recent', 600)):
+            request_id, payload = _wake_record(tmp_path, name, age_s=age_s, content=name)
+            receipt = await authority.submit(actor, Submission(request_id, ref, payload, 'queue'))
+            wakes[name] = receipt.admission_id
+        return head_id
+    store, authority, _head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, head_then_wakes)
+    try:
+        assert _statuses(authority.persistence)[wakes['old']] == ('terminal', 'cancelled')
+        assert _statuses(authority.persistence)[wakes['recent']] == ('queued', None)
+        if admit_head is _person_head:
+            await discard_lost_turns(authority, 's')
+        else:
+            authority._schedule(SessionRef('p', 's'))
+        live = authority.sessions['s']
+        await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
+        assert [text.rpartition('\n')[2] for text in executed] == ['recent', 'FOLLOWER']
+        assert _statuses(authority.persistence)[follower_id] == ('terminal', 'completed')
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_wake_fenced_unknown_in_this_owner_settles_on_the_drain(tmp_path, monkeypatch):
+    """No restart: the drain settles it as automation, with no notice sent to a messaging chat."""
+    from gateway import session_unattended_unknown
+    told = []
+    monkeypatch.setattr(session_unattended_unknown, '_dispatch_notice', lambda *args: told.append(args))
+    store, runner = _runner(tmp_path, monkeypatch, [])
+    db = store.persistence
+    seed_session(db, 's', 'telegram')
+    authority = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
+    authority.sessions['s'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='gw10'), 's')
+    authority._schedule = lambda ref: None
+    ref = SessionRef('p', 's')
+    try:
+        head_id = await _wake_head(authority, AuthorityConnection(authority, Peer(), {'user_id': 'human'}).actor, ref)
+        claimed = db.admissions.claim(epoch=authority.epoch, session_id='s')
+        db.admissions.mark_unknown(epoch=authority.epoch, admission_id=head_id, generation=claimed.generation)
+        assert await session_unattended_unknown.settle_unattended_unknown(authority, ref)
+        assert _statuses(db)[head_id] == ('terminal', 'interrupted') and not told
     finally:
         store.close_all_db_handles()
 
