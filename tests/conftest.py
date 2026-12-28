@@ -936,7 +936,8 @@ def _reset_hosted_room_task_progress():
 def _reset_tui_gateway_server_state():
     mod = sys.modules.get(_TUI_SERVER_MODULE)
     snapshot = None
-    if mod is not None and hasattr(mod, "_methods") and hasattr(mod, "_cfg_cache"):
+    # A thread left by an earlier test may still be importing it; ``_real_stdout`` is the last of these to exist.
+    if mod is not None and hasattr(mod, "_methods") and hasattr(mod, "_real_stdout"):
         snapshot = {
             "methods": dict(mod._methods),
             "cfg": (mod._cfg_cache, mod._cfg_sig, mod._cfg_path),
