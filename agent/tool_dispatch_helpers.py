@@ -61,22 +61,28 @@ _PATH_SCOPED_READERS = frozenset({"read_file", "search_files"})
 _PATH_SCOPED_WRITERS = frozenset({"write_file", "patch"})
 _PATH_SCOPED_TOOLS = _PATH_SCOPED_READERS | _PATH_SCOPED_WRITERS
 
-# Terminal commands that may modify/delete files.
+# Terminal commands that may modify/delete files, also inside ``bash -c "..."``, ``(...)`` or by full path.
+# ``{0,8}`` skips options and their values (``git -C dir reset``) and keeps the scan linear.
 _DESTRUCTIVE_PATTERNS = re.compile(
-    r"""(?:^|\s|&&|\|\||;|`)(?:
-        rm\s|rmdir\s|
-        cp\s|install\s|
-        mv\s|
-        sed\s+-i|
-        truncate\s|
-        dd\s|
-        shred\s|
-        git\s+(?:reset|clean|checkout)\s
+    r"""(?:^|[\s;&|`("'/])(?:
+        (?:rm|rmdir|unlink|cp|install|mv|ln|rsync|truncate|dd|shred|tee|patch|unzip|wget)\s|
+        (?:sed|perl|ruby)(?:\s+\S+){0,8}?\s+(?:-\w*i|--in-place)|
+        git(?:\s+\S+){0,8}?\s+(?:reset|clean|checkout|restore|switch|stash|apply|am|rm|mv
+            |merge|rebase|pull|revert|cherry-pick)(?![\w./-])|
+        find\s[^;|\n]{0,400}\s-delete\b|
+        tar\s+-?\w*x|tar\s[^;|\n]{0,400}\s(?:--extract|-\w*x)|
+        sort(?:\s+\S+){0,8}?\s+-\w*o|
+        curl(?:\s+\S+){0,8}?\s+(?:-\w*[oO]|--output|--remote-name)(?!\s+/dev/null)(?!\S)
     )""",
     re.VERBOSE,
 )
-# Output redirects that overwrite files (> but not >>)
-_REDIRECT_OVERWRITE = re.compile(r'[^>]>[^>]|^>[^>]')
+# Inline code (``python3 -c``, a heredoc) that writes or deletes files.
+_INLINE_WRITE = re.compile(
+    r"""write_text|write_bytes|writeFile|\.write\(|rmtree|\.unlink\(|os\.(?:remove|unlink|rename|replace)\b
+        |shutil\.|open\([^)\n]{0,200}['"][rb]?[wax]""", re.VERBOSE)
+# Redirects that write no file: a duplicated or closed descriptor (``2>&1``, ``>&-``) and ``/dev/null``.
+# The lookahead keeps names that only start that way (``>&2x``, ``>/dev/null.txt``).
+_REDIRECT_WITHOUT_FILE = re.compile(r"""(?:>&(?:[0-9]+|-)|>>?[|&]?\s*/dev/null)(?=$|[\s;|&()<>"'`])""")
 
 def _context_pruned_argument_paths(tool_name: str, args: Any) -> list[str]:
     """Paths whose values contain model-visible context-compression artifacts.
@@ -240,7 +246,9 @@ def _blocked_tool_result(agent, ref: Any, *, block_body: dict[str, Any] | None, 
 
 def _is_destructive_command(cmd: str) -> bool:
     """Heuristic: does this terminal command look like it modifies/deletes files?"""
-    return bool(cmd) and bool(_DESTRUCTIVE_PATTERNS.search(cmd) or _REDIRECT_OVERWRITE.search(cmd))
+    return bool(cmd) and bool(
+        _DESTRUCTIVE_PATTERNS.search(cmd) or _INLINE_WRITE.search(cmd)
+        or ">" in _REDIRECT_WITHOUT_FILE.sub(" ", cmd))
 
 
 def _extend_tool_timeout(tool_name: str, default: float | None) -> float | None:
@@ -786,7 +794,6 @@ __all__ = [
     "_PATH_SCOPED_READERS",
     "_PATH_SCOPED_TOOLS",
     "_PATH_SCOPED_WRITERS",
-    "_REDIRECT_OVERWRITE",
     "_TerminalPostClaim",
     "_append_subdir_hint_to_multimodal",
     "_bind_worker_dispatch",
