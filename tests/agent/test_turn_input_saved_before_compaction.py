@@ -358,15 +358,25 @@ def test_delivery_that_landed_before_the_early_save_stays_in_the_live_chat(chat,
 
 
 def _turn_with_history(chat, text, reshape=None, tokens=5_000, error=None):
-    """One turn over the reloaded chat; ``reshape`` edits the loaded history as a surface or a repair would."""
-    history = conversation(chat.db, chat.agent.session_id, ConversationRequest(repair_alternation=True))
+    """One turn over the reloaded chat; ``reshape`` edits the loaded history as a surface or a repair would.
+
+    An ordinary turn reloads the stored rows at admission, so an edited history only reaches the loop from a
+    caller that holds the turn lease itself and declares its snapshot authoritative."""
+    session_id, holder, owned = chat.agent.session_id, "surface-turn", {}
+    history = conversation(chat.db, session_id, ConversationRequest(repair_alternation=True))
     if reshape:
         reshape(history)
+        assert chat.db.coordination.try_acquire_turn_lease(session_id=session_id, holder=holder)
+        owned = {"session_turn_lease_holder": holder, "borrowed_session_snapshot_authoritative": True}
     create = chat.agent.client.chat.completions.create
     create.reset_mock()
     create.side_effect = error or [_reply("answer " + "lorem ipsum " * 300, tokens)] * 3
     with patch("agent.context_compressor.call_llm", lambda **_kw: _reply("## Goal\nSteps.")):
-        return chat.agent.run_conversation(text, conversation_history=history, task_id="sid")
+        try:
+            return chat.agent.run_conversation(text, conversation_history=history, task_id="sid", **owned)
+        finally:
+            if owned:
+                chat.db.coordination.release_turn_lease(session_id=session_id, holder=holder)
 
 
 def _stands_for_unnamed_rows(history):

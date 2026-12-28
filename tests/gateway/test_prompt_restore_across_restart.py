@@ -281,14 +281,14 @@ async def _restored_question(owner, tmp_path, monkeypatch, clarify_id):
 @pytest.mark.asyncio
 async def test_a_restored_answer_admitted_before_submit_failed_is_never_given_twice(owner, tmp_path, monkeypatch):
     authority, ref, generation = await _restored_question(owner, tmp_path, monkeypatch, 'q-commit')
-    publish, failed = authority._publish_pending, []
+    publish, failed = authority._publish_pending_async, []
 
-    def fail_after_commit(target):  # submit's follow-up read fails once the admission committed
+    async def fail_after_commit(target):  # submit's follow-up read fails once the admission committed
         if not failed:
             failed.append(target)
             raise OSError('pending read failed')
-        return publish(target)
-    monkeypatch.setattr(authority, '_publish_pending', fail_after_commit)
+        return await publish(target)
+    monkeypatch.setattr(authority, '_publish_pending_async', fail_after_commit)
     with pytest.raises(OSError):
         await authority.respond(ACTOR, ref, generation, 'q-commit', {'answer': 'staging'}, kind='clarify')
     assert (await authority.attach(OPERATOR, ref, history=False)).prompts == (), 'the committed answer stands'
