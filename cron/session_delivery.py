@@ -9,6 +9,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 
+from cron.jobs_error_text import exception_text
 from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
@@ -286,7 +287,7 @@ def deliver_to_session(job: dict, content: str, session_id: str, *,
         return _receipt(job, session_id, key, status, pending.get("error") or "")
     except Exception as exc:
         logger.warning("Scheduled wake for session %s unverified", session_id, exc_info=True)
-        return f"session:{session_id} scheduled wake unverified: {exc}; inspect before rearming"
+        return f"session:{session_id} scheduled wake unverified: {exception_text(exc)}; inspect before rearming"
 
 
 def deliver_chat_turn(job, content, target, *, for_failure, delivery_errors, unverified_targets) -> int:
