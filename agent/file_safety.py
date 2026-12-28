@@ -478,11 +478,15 @@ def is_write_denied(path: str) -> bool:
     return _classify_write_denial(path) is not None
 
 
-def get_write_denied_error(path: str, *, verb: str = "Write", entry: bool = False) -> Optional[str]:
+def get_write_denied_error(path: str, *, verb: str = "Write", entry: bool = False,
+                           safe_root: bool = True) -> Optional[str]:
     """Return a user/model-facing error when writes to ``path`` are blocked
-    (``entry``: see :func:`_classify_write_denial`)."""
+    (``entry``: see :func:`_classify_write_denial`). ``safe_root=False``: the caller's spelling is not
+    the writer's, so only the denylists are judged and the writer checks ``HERMES_WRITE_SAFE_ROOT``."""
     denial = _classify_write_denial(path, entry=entry)
     if denial == "safe_root":
+        if not safe_root:
+            return None
         roots_display = os.pathsep.join(sorted(get_safe_write_roots()))
         return (
             f"{verb} denied: '{path}' is outside HERMES_WRITE_SAFE_ROOT "

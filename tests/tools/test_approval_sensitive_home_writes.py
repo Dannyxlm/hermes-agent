@@ -370,6 +370,14 @@ class TestApprovalGatedPathsStayInsideSafeRoot:
         assert not result.get("error"), result
         assert (container / "new.txt").read_text() == "ok"
 
+    def test_credential_store_is_refused_on_another_backend_too(self, tmp_path, monkeypatch):
+        # Only the safe root waits for the backend's spelling; the credential denylist does not.
+        from tools.builtin.files.guards import _check_write_denied
+
+        self._mounted_file_ops(tmp_path, monkeypatch)
+        assert "credential" in (_check_write_denied(str(tmp_path / ".ssh" / "id_rsa")) or "")
+        assert _check_write_denied(str(tmp_path / "host" / "new.txt")) is None
+
     @pytest.mark.parametrize("ops", [
         "*** Add File: {host}/a.txt\n+a\n*** Add File: {outside}\n+b",
         "*** Update File: {outside}\n@@\n-old\n+new\n*** Delete File: {host}/keep.txt",
