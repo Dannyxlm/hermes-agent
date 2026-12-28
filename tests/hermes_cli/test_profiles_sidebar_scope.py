@@ -7,8 +7,8 @@ Two behaviors that only show up with more than one profile on disk:
   show another profile's Telegram threads and cronjobs (#65710, #42651,
   #70629).
 * ``/api/profiles/projects/tree`` must build each profile's tree from that
-  profile's own state.db AND its own projects.db, and hand back ids that can
-  coexist in one list.
+  profile's own state.db AND the projects attached to it in the host's shared
+  projects.db, and hand back ids that can coexist in one list.
 """
 
 import pytest
@@ -88,8 +88,9 @@ def _seed_session(home, session_id, *, source, cwd=None, tokens=None, cost=None,
 def _seed_project(home, name, folder):
     from hermes_cli import projects_db
 
-    with projects_db.connect_closing(db_path=home / "projects.db") as conn:
-        return projects_db.create_project(conn, name=name, folders=[str(folder)])
+    root, profile = projects_db.shared_projects_root(home)
+    with projects_db.connect_closing(db_path=root / "projects.db") as conn:
+        return projects_db.create_project(conn, name=name, folders=[str(folder)], profile=profile)
 
 
 def _slice_ids(payload, slice_name):
@@ -205,6 +206,7 @@ class TestCrossProfileProjectTree:
             "tokens": 45,
             # The profile's chats, not the one row the window asked for.
             "sessions": 3,
+            "settled_count": 0,
         }
 
     def test_home_is_one_bucket_across_profiles(self, client, profiles_on_disk):
@@ -225,10 +227,10 @@ class TestCrossProfileProjectTree:
         assert {(group["profile"], group["count"]) for group in homes[0]["sessionIdGroups"]} == {
             ("default", 1), ("worker", 1)}
 
-    def test_each_profile_contributes_its_own_projects_db(self, client, profiles_on_disk, tmp_path):
+    def test_each_profile_contributes_its_own_projects(self, client, profiles_on_disk, tmp_path):
         """Proves the per-profile scoping, not just that two trees got merged.
 
-        The builder reads projects.db, the repo-scan policy and the junk
+        The builder reads the attached projects, the repo-scan policy and the junk
         filters through ``get_hermes_home()``. If the fan-out failed to rebind
         it per profile, every tree would come back describing whichever home
         the process happens to be running as.
@@ -243,6 +245,29 @@ class TestCrossProfileProjectTree:
         labels = {project["label"] for project in payload["projects"] if not project["isNoProject"]}
 
         assert labels == {"Only default", "Only worker"}
+
+    def test_a_shared_project_shows_for_every_attached_profile_and_no_other(
+        self, client, profiles_on_disk, tmp_path
+    ):
+        from hermes_cli import projects_db
+
+        for name, home in profiles_on_disk.items():
+            _seed_session(home, f"{name}-chat", source="cli")
+        with projects_db.connect_closing(db_path=profiles_on_disk["default"] / "projects.db") as conn:
+            for label, agents in (("Both", ["default", "worker"]), ("Default only", ["default"])):
+                (tmp_path / "repos" / label).mkdir(parents=True)
+                projects_db.create_project(
+                    conn, name=label, folders=[str(tmp_path / "repos" / label)], agents=agents)
+
+        def labels(profile):
+            payload = client.get("/api/profiles/projects/tree", params={"profile": profile}).json()
+            assert payload["errors"] == []
+            return {project["label"] for project in payload["projects"] if not project["isNoProject"]}
+
+        assert labels("default") == {"Both", "Default only"}
+        assert labels("worker") == {"Both"}
+        # Reading a profile's tree must not start a per-profile store again.
+        assert not (profiles_on_disk["worker"] / "projects.db").exists()
 
     def test_a_named_profile_reads_only_its_own_tree(self, client, profiles_on_disk, tmp_path):
         # The per-profile read a native grant makes; its caller merges the profiles by mergeKey.

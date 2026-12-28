@@ -9,6 +9,7 @@ import time
 import pytest
 
 from agent.subagents import background as ad
+from persistence import AuthorityRefusal
 from persistence_assembly import store_location
 
 
@@ -87,7 +88,7 @@ def test_dispatch_prunes_settled_history_without_losing_pending_replay():
             "SELECT delegation_id FROM async_delegations WHERE delivery_state IN ('delivered','dropped')")}
     assert pending == pending_ids
     assert len(history) == ad._MAX_RETAINED_COMPLETED
-    assert "history-0" not in history
+    assert "history-1" not in history  # the oldest delivered row goes before any dropped one
     offered = queue.Queue()
     assert ad.restore_undelivered_completions(offered) == len(pending_ids)
     assert {offered.get_nowait()["delegation_id"] for _ in pending_ids} == pending_ids
@@ -95,8 +96,10 @@ def test_dispatch_prunes_settled_history_without_losing_pending_replay():
     assert not ad.claim_completion_delivery("pending-0", "duplicate")
 
 
-def test_pending_overflow_records_drop_before_shedding_delivery(monkeypatch, caplog):
-    monkeypatch.setattr(ad, "_MAX_DURABLE_PENDING", 2)
+def test_pending_overflow_never_sheds_an_owed_report(monkeypatch):
+    """The pending limit refuses new dispatches (``delegation_capacity``); a report already owed stays claimable."""
+    from persistence.authority import coordination as spec
+    monkeypatch.setattr(spec, "DELEGATION_MAX_DURABLE_PENDING", 2)
     now = time.time()
     with _transaction() as conn:
         for i in range(3):
@@ -106,23 +109,16 @@ def test_pending_overflow_records_drop_before_shedding_delivery(monkeypatch, cap
 
     ad._prune_durable_records()
 
-    dropped = ad.get_durable_delegation("pending-0")
-    assert dropped is not None
-    assert dropped["delivery_state"] == "dropped"
-    assert dropped["result"]["summary"] == "retained result"
-    assert not ad.claim_completion_delivery("pending-0", "late-queued-copy")
-    assert not ad.complete_completion_delivery("pending-0", "in-flight")
-    with _transaction() as conn:
-        assert conn.execute("""SELECT delivery_claim, delivery_claimed_at FROM async_delegations
-                               WHERE delegation_id='pending-0'""").fetchone() == (None, None)
-    assert all(ad.get_durable_delegation(f"pending-{i}")["delivery_state"] == "pending" for i in (1, 2))
-    assert "pending retention limit" in caplog.text
+    assert all(ad.get_durable_delegation(f"pending-{i}")["delivery_state"] == "pending" for i in range(3))
+    assert ad.complete_completion_delivery("pending-0", "in-flight")
+    with pytest.raises(AuthorityRefusal, match="delegation_capacity"):
+        ad._persist_dispatch({"delegation_id": "next", "dispatched_at": now})
     offered = queue.Queue()
     assert ad.restore_undelivered_completions(offered) == 2
     assert {offered.get_nowait()["delegation_id"] for _ in range(2)} == {"pending-1", "pending-2"}
 
 
-def test_expired_delivered_and_dropped_history_is_pruned_but_pending_and_live_remain():
+def test_expired_delivered_history_is_pruned_but_dropped_pending_and_live_remain():
     old = time.time() - ad._DURABLE_RETENTION_SECONDS - 1
     with _transaction() as conn:
         _seed(conn, "old-delivered", delivery="delivered", updated_at=old)
@@ -135,7 +131,7 @@ def test_expired_delivered_and_dropped_history_is_pruned_but_pending_and_live_re
 
     with _transaction() as conn:
         assert {row[0] for row in conn.execute("SELECT delegation_id FROM async_delegations")} == {
-            "old-pending", "running", "finalizing"}
+            "old-dropped", "old-pending", "running", "finalizing"}
 
 
 @pytest.mark.parametrize('commit_during_finalize', [False, True])

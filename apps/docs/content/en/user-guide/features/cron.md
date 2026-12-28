@@ -39,6 +39,15 @@ A job Hermes makes without naming toolsets, and that only messages you, runs wit
 
 Cards do not follow `approvals.mode`: with approvals off or yolo, new jobs and edits still ask. Where nobody can answer a card (a cron run that may schedule, `hermes chat -q`, kanban workers, the API server and other unattended platforms) jobs save at once, as before, and Hermes is not told to propose any. Jobs you create from the CLI, the dashboard or Desktop's Scheduled Jobs page never ask. Paused jobs are listed everywhere (`/cron list` in chat, `hermes cron list`, the dashboard), tagged paused.
 
+To skip the cards on your own turns, whatever the job does:
+
+```yaml
+cron:
+  owner_skips_cards: true   # default: false
+```
+
+A job Hermes creates or edits on a turn you typed in the app, the Desktop, the TUI or a gateway-connected terminal chat then saves at once, and Hermes says in one line what it set and how to undo it. It applies to the profile that sets it. Every other turn keeps the tiers above: messaging chats, voice, messages from other bots, background results, `/bg` tasks, and a turn that took in another message while it ran (in the older mobile and TUI route, also a message that waited in the queue). Resuming a job you paused still asks. Anything Hermes reads during your turn (an email, a web page) can influence the jobs it makes there, so leave this off if you want a card between the two.
+
 To keep Hermes to the jobs you ask for:
 
 ```yaml

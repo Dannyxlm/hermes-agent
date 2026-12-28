@@ -93,7 +93,7 @@ async def test_oneshot_gateway_preserves_family_intake_before_execution(monkeypa
             return {"stored_session_id": "child"}
 
     @asynccontextmanager
-    async def connected():
+    async def connected(**_kwargs):
         yield Peer()
 
     async def rendered(self, query, *, oneshot):

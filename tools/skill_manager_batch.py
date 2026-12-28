@@ -328,6 +328,19 @@ def _rollback(snapshots, results, folders, claims):
 _ADVISORY_KEYS = ("lint_warnings", "lint_hint")
 
 
+def _record_batch_changes(record, find_skill, ledger_before, ledger_complete, session_id):
+    """One reviewable ledger row per skill the committed batch touched."""
+    for nm, before in ledger_before.items():
+        if before is None:  # a failed capture is not an empty folder: undoing that row would delete untouched files
+            continue
+        with suppress(Exception):
+            post = find_skill(nm)
+            record(
+                "batch", nm, before=before, after_root=post["path"] if post else None,
+                evidence={"session_id": session_id, "anchor_message_id": None,
+                          "review_committed": True, "capture_complete": ledger_complete.get(nm, False)})
+
+
 def _skill_manage_batch(operations, default_name: str | None = None, task_id: str | None = None,
                         session_id: str | None = None) -> str:
     """Apply operations atomically: every touched skill is snapshotted first and any
@@ -400,7 +413,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                                for nm, (pre_dir, _snap, _existed, _external) in snapshots.items()}
         results = []
         pending = []  # (folder, publish) per applied op: history and usage are written only on commit
-        in_flight_op = None
+        in_flight_op = in_flight_folder = None
         rollback_failed = False
         token = _smt._skill_gate_bypass.set(True)
         review_token = _smt._skill_review_batch.set(True)
@@ -409,6 +422,8 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 rollback_results = results
                 rollback_folders = [f for f, _ in pending]
                 in_flight_op = {"name": names[i], "action": op["action"], "file_path": op.get("file_path")}
+                # Where this op will write: an earlier op may have given the name to another folder.
+                in_flight_folder = (_smt._find_skill(names[i]) or {}).get("path")
                 try:
                     raw = _smt._skill_manage_from(
                         {**op, "name": names[i], "operations": None},
@@ -418,8 +433,8 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                     logger.exception("skill_manage batch operation raised; undoing the batch")
                     # A raising handler can leave its own file or parent directories behind.
                     rollback_results = [*results, in_flight_op]
-                    rollback_folders = [*rollback_folders, None]
-                    parsed = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+                    rollback_folders = [*rollback_folders, in_flight_folder]
+                    parsed = {"success": False, "error": f"operation raised {type(exc).__name__}"}
                 else:
                     try:
                         parsed = json.loads(raw)
@@ -452,29 +467,24 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
             # Include the current op: an interrupted writer may already have replaced its file.
             rollback_failed = True  # Keep recovery copies if rollback itself is interrupted.
             rb_results = [*results, in_flight_op] if in_flight_op is not None else results
-            rb_folders = [f for f, _ in pending] + ([None] if in_flight_op is not None else [])
+            rb_folders = [f for f, _ in pending] + ([in_flight_folder] if in_flight_op is not None else [])
             note, rollback_failed = _rollback(snapshots, rb_results, rb_folders, claims)
             pending.clear()
             logger.warning("Skill batch interrupted: %s", note)
             raise
         finally:
-            _smt._skill_review_batch.reset(review_token)
             _smt._skill_gate_bypass.reset(token)
-            for _, publish in pending:
-                publish()
+            try:
+                for _, publish in pending:
+                    publish()  # still marked as batch steps: only the batch row below is a reviewable change
+            finally:
+                _smt._skill_review_batch.reset(review_token)
             if rollback_failed:
                 # Keep the snapshots so the operator can still recover by hand.
                 logger.warning("skill_manage batch rollback failed, snapshots kept at %s", snap_root)
             else:
                 shutil.rmtree(snap_root, ignore_errors=True)
-        for nm in dict.fromkeys(names):
-            with suppress(Exception):
-                post = _smt._find_skill(nm)
-                skill_ledger.record_mutation(
-                    "batch", nm, before=ledger_before.get(nm) or [],
-                    after_root=post["path"] if post else None,
-                    evidence={"session_id": session_id, "anchor_message_id": None,
-                              "review_committed": True, "capture_complete": ledger_complete.get(nm, False)})
+        _record_batch_changes(skill_ledger.record_mutation, _smt._find_skill, ledger_before, ledger_complete, session_id)
     # utf-8-sig + errors="replace": SKILL.md files are user-authored and sometimes carry a Notepad BOM or
     # stray non-UTF-8 bytes. Pinning UTF-8 with replacement keeps skill_view deterministic across platforms
     # — falling back to the machine locale (cp1252/GBK) would make the same skill render differently per

@@ -12,6 +12,7 @@ whole-file overwrite of content this task never saw or that changed since.
 
 import fnmatch
 import os
+import re
 import unicodedata
 from pathlib import Path
 from typing import Callable
@@ -323,6 +324,11 @@ _APPROVAL_UNAVAILABLE = "requires approval but the approval subsystem is unavail
 _NO_HUMAN = "requires approval but no interactive user or gateway is present to approve it."
 
 
+def _names(targets) -> str:
+    """File names without their folders, for the words that also reach a Lock Screen. The card's command has the path."""
+    return ", ".join(re.split(r"[\\/]", t.rstrip("\\/"))[-1] for t in dict.fromkeys(targets))
+
+
 def _request_protected_instruction_approval(
     reasons: list[str],
     task_id: str = "default",
@@ -338,7 +344,7 @@ def _request_protected_instruction_approval(
     """
     targets = ", ".join(dict.fromkeys(reasons))
     description = (
-        f"Write to protected agent-instruction file(s): {targets}. "
+        f"Write to protected agent-instruction file(s): {_names(reasons)}. "
         "These files steer future agent behavior; approval is always "
         "required (not bypassed by auto-approve).")
     display = f"<write to {targets}>"
@@ -480,7 +486,7 @@ def _check_approval_required_write(
     for pattern_key, targets in by_key.items():
         noun, why_gated = _APPROVAL_WRITE_CLASSES[pattern_key]
         display_targets = ", ".join(dict.fromkeys(targets))
-        description = f"Write to {noun}: {display_targets}. {why_gated}, so writes require your approval."
+        description = f"Write to {noun}: {_names(targets)}. {why_gated}, so writes require your approval."
         blocked = (
             f"BLOCKED: write to {noun} ({display_targets}) "
             "{why} Do NOT retry it via another path (terminal, execute_code) "

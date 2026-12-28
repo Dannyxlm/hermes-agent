@@ -220,7 +220,10 @@ def _drop_session_column(path, column):
         # A pre-column store has neither modern projection triggers nor dependent indexes.
         for trigger in TRIGGERS:
             conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
-        conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+        for kind, name in conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('index', 'trigger') AND instr(sql, ?)",
+                (column,)).fetchall():
+            conn.execute(f"DROP {kind} {name}")
         omit_session_list_revision(conn)
         for (trg,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE '%trigram%'").fetchall():
             conn.execute(f"DROP TRIGGER IF EXISTS {trg}")

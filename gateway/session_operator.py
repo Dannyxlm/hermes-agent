@@ -21,6 +21,19 @@ def is_viewer_input(row):
             and {'text'} <= set(row['payload']) <= LOCAL_INPUT_FIELDS | {'local_operator_v1'})
 
 
+def typed_by_owner(row):
+    """Whether the chat's owner typed all of this claim: a viewer's prompt with no producer in its batch, not a
+    machine's finite or unattended send, another operator's input, a Kanban card or anything spoken. The caller has
+    already ruled out a named author, voice mode and hidden text."""
+    if row.get('batch_ids') and len(row.get('submission_ids') or ()) != len(row['batch_ids']) + 1:
+        return False  # compiled from the typed rows only: a producer at its head shows in the count alone
+    def typed(payload):
+        surface = payload.get('surface_v1') or {}
+        return (not {'finite', 'unattended', 'local_operator_v1', 'kanban_card_v1'} & set(payload)
+                and surface.get('surface') != 'voice-live' and not surface.get('voice_turn') and not surface.get('voice_aside'))
+    return all(is_viewer_input(r) and typed(r['payload']) for r in (row, *row.get('batch_rows', ())))
+
+
 def check_local_input(authority, ref, row, *, source=None):
     payload = row['payload']
     allowed = set(LOCAL_INPUT_FIELDS)

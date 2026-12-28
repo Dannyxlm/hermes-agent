@@ -84,14 +84,14 @@ def _compact_project(pruner: Pruner, store: Path, cwd: str, scratch_index: Path,
         return
     # The next take would drop them too, but a diff or safe restore stages on this index first.
     clear_stale_index_lock(index)
-    if not _unstage_excluded(store, cwd, index):
+    if _unstage_excluded(store, cwd, index) is None:
         raise PruneError(f"could not drop excluded paths from {index.name}'s index")
 
 
 def _filtered_tree(store: Path, cwd: str, index: Path, tree: str) -> str:
     """``tree`` without the paths the store's excludes now cover (the same tree when none)."""
     ok, _, err = _run_git(["read-tree", tree], store, cwd, index_file=index)
-    if not ok or not _unstage_excluded(store, cwd, index):
+    if not ok or _unstage_excluded(store, cwd, index) is None:
         raise PruneError(f"could not filter checkpoint tree {tree[:12]}: {err}")
     ok, filtered, err = _run_git(["write-tree"], store, cwd, index_file=index)
     if not ok or not filtered:

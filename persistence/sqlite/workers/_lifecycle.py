@@ -146,7 +146,7 @@ def worker_activity(holder, conn, session_id, payload):
                            (when, bound_activity_description(payload['description']),
                             normalize_activity_provenance(payload['provenance']).value, session_id, when))
     if updated.rowcount:
-        write_step(conn, session_id, step_kind, step_tool)
+        write_step(holder, conn, session_id, step_kind, step_tool)
     return {'value': None}
 
 
@@ -165,7 +165,7 @@ def worker_activity_clear(holder, conn, session_id, payload):
     updated = conn.execute('UPDATE sessions SET last_activity_description=?,last_activity_provenance=? WHERE id=?',
                            ('', ActivityProvenance.UNKNOWN.value, session_id))
     if updated.rowcount:
-        write_step(conn, session_id, 'idle', None)
+        write_step(holder, conn, session_id, 'idle', None)
     return {'value': None}
 
 

@@ -3,7 +3,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.persistence_sqlite.core._fork_store import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session, seed_usage
 from tui_gateway import server
 from gateway.session_usage import tui_usage, usage_stats
 
@@ -40,10 +41,9 @@ def test_usage_unknown_fields_are_omitted(usage_for):
 
 
 def test_usage_persisted_actual_cost_overrides_agent_estimate(tmp_path, usage_for):
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        db.create_session("cost-session", "desktop")
-        db._conn.execute("UPDATE sessions SET estimated_cost_usd=0.2, actual_cost_usd=0.15, "
-                         "cost_status='actual' WHERE id='cost-session'")
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        seed_session(db, "cost-session", "desktop")
+        seed_usage(db, "cost-session", estimated_cost_usd=0.2, actual_cost_usd=0.15, cost_status="actual")
         agent = SimpleNamespace(_session_db=db, session_id="cost-session",
                                 session_estimated_cost_usd=0.2, session_cost_status="estimated")
         usage = usage_for(agent)

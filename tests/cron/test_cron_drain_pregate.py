@@ -91,7 +91,7 @@ def _install_local_agent_bridge(monkeypatch, home: Path):
     fake_db.sessions.get.return_value = None
     fake_authority = SimpleNamespace(persistence=fake_db)
 
-    def fake_canonical(job, *, extra_prompt=None, cancel_event=None, execution_id=None):
+    def fake_canonical(job, *, extra_prompt=None, cancel_event=None, execution_id=None, pregate=None):
         eid = execution_id or job.get("execution_id") or "exec-local"
         token = session_cron.bind_execution(fake_authority, f"sess-{eid}", job["id"], eid)
         try:

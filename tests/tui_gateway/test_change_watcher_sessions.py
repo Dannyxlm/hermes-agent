@@ -48,15 +48,14 @@ def test_sessions_signature_ignores_gateway_heartbeat_only_writes(tmp_path, monk
     assert server._sessions_sig() == before
 
 
-def test_live_watch_expires_only_the_changed_owner_until_topology_changes(tmp_path, monkeypatch):
+def test_live_watch_expires_the_changed_chat_owner_and_every_reader_of_the_shared_projects(tmp_path, monkeypatch):
     from hermes_cli.web_routers import profile_sessions_cache as cache
     from tui_gateway.mobile_history_cache import history_pages
 
-    homes = {"default": tmp_path, "worker": tmp_path / "worker"}
-    homes["worker"].mkdir()
-    for home in homes.values():
-        for name in ("state.db", "projects.db"):
-            _seed_store(home / name)
+    homes = {"default": tmp_path, "worker": tmp_path / "profiles" / "worker"}
+    homes["worker"].mkdir(parents=True)
+    for path in (tmp_path / "projects.db", *(home / "state.db" for home in homes.values())):
+        _seed_store(path)
     monkeypatch.setattr(server, "_watched_profile_homes", lambda: dict(homes))
     for attr in ("_change_sigs", "_change_checked_at", "_change_broadcast_at", "_change_backoff"):
         monkeypatch.setattr(server, attr, {})
@@ -70,7 +69,7 @@ def test_live_watch_expires_only_the_changed_owner_until_topology_changes(tmp_pa
         server._process_watch_event(event, *server._CHANGE_WATCHES[event], clock=lambda: t, publish=False)
 
     def change(database):
-        with closing(sqlite3.connect(homes["worker"] / database)) as db:
+        with closing(sqlite3.connect(database)) as db:
             db.execute("UPDATE sessions SET title = 'Renamed with a longer label'")
             db.commit()
 
@@ -81,13 +80,15 @@ def test_live_watch_expires_only_the_changed_owner_until_topology_changes(tmp_pa
     tick("projects.changed")
     initial = revisions(tmp_path)
     old_sessions, old_projects = revisions(homes["worker"])
-    change("projects.db")
+    change(tmp_path / "projects.db")
     tick("projects.changed")
     current_sessions, current_projects = revisions(homes["worker"])
     assert old_sessions == current_sessions and old_projects != current_projects
-    assert initial == revisions(tmp_path)
+    # One store serves every profile of the host, so the launch profile's tree expires too.
+    assert initial[0] == revisions(tmp_path)[0] and initial[1] != revisions(tmp_path)[1]
     assert not invalidations
-    change("state.db")
+    initial = revisions(tmp_path)
+    change(homes["worker"] / "state.db")
     tick("sessions.changed")
     new_sessions, new_projects = revisions(homes["worker"])
     assert old_sessions != new_sessions and current_projects != new_projects
@@ -170,37 +171,35 @@ def test_current_store_notifies_on_committed_list_changes_without_scanning_histo
     assert not digests, 'watcher scanned the full session projection on a current schema'
 
 
-def test_project_watcher_detects_same_tick_wal_reuse_by_one_owner(tmp_path, monkeypatch):
+def test_project_watcher_detects_same_tick_wal_reuse_in_the_shared_store(tmp_path, monkeypatch):
     from hermes_cli import projects_db
     from hermes_cli.sqlite_safe_read import close_data_version_probes
     from tui_gateway import change_watcher
 
-    sibling = tmp_path / "worker"
-    sibling.mkdir()
+    sibling = tmp_path / "profiles" / "worker"
+    sibling.mkdir(parents=True)
     monkeypatch.setattr(change_watcher, "_watched_profile_homes", lambda: {"default": tmp_path, "worker": sibling})
     # Preserve actual sizes and paths, model a filesystem returning the same timestamp.
     files = change_watcher._files_sig
     monkeypatch.setattr(change_watcher, "_files_sig", lambda paths: tuple((p, 1, size) for p, _, size in files(paths)))
-    local, target = tmp_path / "projects.db", sibling / "projects.db"
+    target = tmp_path / "projects.db"
     try:
-        with projects_db.connect_closing(local) as db:
-            projects_db.create_project(db, name="Local")
         with projects_db.connect_closing(target) as writer:
-            pid = projects_db.create_project(writer, name="Alpha")
+            projects_db.create_project(writer, name="Local")
+            pid = projects_db.create_project(writer, name="Alpha", profile="worker")
             writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            projects_db.update_project(writer, pid, name="Bravo")
+            projects_db.update_project(writer, pid, name="Bravo", profile="worker")
             writer.execute("PRAGMA wal_checkpoint(RESTART)")
             before = change_watcher._projects_sig()
-            projects_db.update_project(writer, pid, name="Delta")
+            projects_db.update_project(writer, pid, name="Delta", profile="worker")
             after = change_watcher._projects_sig()
             payload = change_watcher._projects_changed_payload(before, after)
-            assert payload and payload["profiles"] == ["worker"]
-            assert change_watcher._changed_listing_homes("projects.changed", before, after) == [sibling]
+            assert payload and payload["profiles"] == ["default", "worker"]
+            assert change_watcher._changed_listing_homes("projects.changed", before, after) == [None]
             close_data_version_probes(target)
             assert change_watcher._projects_sig() == after
     finally:
         close_data_version_probes(target)
-        close_data_version_probes(local)
 
 
 def test_project_watcher_ignores_a_timestamp_change_without_a_commit(tmp_path, monkeypatch):

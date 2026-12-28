@@ -227,29 +227,29 @@ def _prune_durable_records() -> None:
 
 
 def merge_completion_children(event, result, task, partial):
-    """A terminal batch incorporates child facts committed before this transaction."""
+    """Merge child facts committed before this transaction. Only the notice (*event*) calls a resuming child waiting."""
     if not task.get('is_batch') or not partial.get('partial'):
         return
-    recorded = {r['task_index']: r for r in partial.get('results', [])
-                if type(r.get('task_index')) is int}
+    waiting = {r.get('task_index') for r in event.get('results') or [] if r.get('status') == 'waiting_to_resume'}
+    recorded = {r['task_index']: r for r in partial.get('results', []) if type(r.get('task_index')) is int}
     for entry in result.get('results', []):
         if type(entry.get('task_index')) is not int:
             continue
         incoming = dict(entry)
         placeholder = incoming.pop('_completion_placeholder', False)
-        index = incoming['task_index']
-        if not placeholder or index not in recorded:
-            recorded[index] = incoming
+        if not placeholder or incoming['task_index'] not in recorded:
+            recorded[incoming['task_index']] = incoming
     indexes = task.get('task_indexes') or list(range(len(task.get('goals') or [])))
     children = [recorded.get(i) or {'task_index': i, 'status': 'unknown', 'summary': None,
                                    'error': event.get('error')} for i in indexes]
-    event['results'] = result['results'] = children
+    result['results'] = children
+    event['results'] = [{**r, 'status': 'waiting_to_resume'} if r['task_index'] in waiting else r for r in children]
 
 
 def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delivery: str = "pending") -> Optional[str]:
     """*delivery* ``delivered``: a unit whose every child waits on a promised automatic resume is recorded but never
     offered (restart recovery must not resurrect it)."""
-    event, result = redact_completion_event(event), redact_child_result(result)
+    live, event, result = (event, result), redact_completion_event(event), redact_child_result(result)
     if remote := worker_ledger():
         return remote.complete(event, result, delivery)
     with _DB_LOCK, _ledger() as store:
@@ -262,15 +262,15 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
                 ).fetchone()
                 eff_delivery = delivery
                 if row is not None:
-                    merge_completion_children(event, result, json.loads(row[0] or "{}"), json.loads(row[1] or "{}"))
+                    for report in (live, (event, result)):  # the caller queues *live* for the parent
+                        merge_completion_children(*report, json.loads(row[0] or "{}"), json.loads(row[1] or "{}"))
                     if row[2] == "dropped":
                         eff_delivery = "dropped"
                         from persistence.sqlite.authority.coordination import cancelled_delegation_payload
                         ev, res = cancelled_delegation_payload(event, result, None)
-                        event.clear()
-                        event.update(ev)
-                        result.clear()
-                        result.update(res)
+                        for old, new in ((event, ev), (result, res)):
+                            old.clear()
+                            old.update(new)
                 cursor = conn.execute(
                     """UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
                            event_json=?, result_json=?, delivery_state=?

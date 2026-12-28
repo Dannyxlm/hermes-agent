@@ -71,6 +71,9 @@ class _FakeGateway:
     def _running_agent_count(self):
         return len(self._running_agents)
 
+    def _snapshot_running_agents(self):
+        return dict(self._running_agents)
+
     def _active_cron_job_count(self):
         return 0
 

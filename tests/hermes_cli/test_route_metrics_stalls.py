@@ -342,7 +342,7 @@ def test_gateway_http_and_read_plane_lifespans_install_250ms_watchdog(monkeypatc
 
     monkeypatch.setattr(route_metrics, "install_event_loop_lag_monitor", _fake_install)
     monkeypatch.setattr(web_server_read_plane, "install_event_loop_lag_monitor", _fake_install)
-    monkeypatch.setattr(web_server_app, "_list_cloud_machines_at_boot", lambda: None)
+    monkeypatch.setattr("hermes_cli.cloud_agents.machines.start_discovery", lambda _name: None)
 
     async def _noop_loop(*_a, **_kw):
         await asyncio.sleep(60)

@@ -7,13 +7,14 @@ raw SQL; readers that fall behind retention take a full snapshot instead of losi
 from __future__ import annotations
 
 # Keep the producer and watcher on exactly the same projection contract. Activity
-# heartbeats are deliberately absent; real transcript appends change message_count.
+# heartbeats are deliberately absent; real transcript appends change message_count, and a
+# rewrite that keeps the count changes transcript_revision.
 SESSION_SIGNATURE_FIELDS = (
     "id", "source", "session_key", "display_name", "model", "parent_session_id",
     "started_at", "ended_at", "end_reason", "message_count", "tool_call_count",
     "cwd", "git_branch", "git_repo_root", "title", "title_source", "profile_name",
     "archived", "pinned", "hidden", "last_read_at", "handoff_state", "settled",
-    "settle_after_run",
+    "settle_after_run", "transcript_revision",
 )
 RETAIN_CHANGES = 4096
 TABLE = "session_projection_changes"

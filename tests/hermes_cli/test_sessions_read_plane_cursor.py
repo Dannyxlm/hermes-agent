@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from hermes_cli.web_routers import sessions
 from hermes_cli.web_server_read_plane import create_read_plane_app
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tests.tui_gateway.test_inbox_summaries import inbox as inbox, mobile_home as mobile_home, request  # noqa: PLC0414 - imported pytest fixtures
 from tests.tui_gateway.test_session_change_cursor import PHONE_EXCLUDES
 from tui_gateway import inbox_summaries as summaries
@@ -100,6 +101,38 @@ def test_interchangeable_lists_and_deltas(inbox, plane, writer, monkeypatch):
     writer.execute("DELETE FROM sessions WHERE id='tip'")
     assert parity(inbox, plane, compressed["change_cursor"])["repair"]
     assert "same" in {s["id"] for s in parity(inbox, plane)["sessions"]}
+
+
+def _turn(reply):
+    return [{"role": "user", "content": "Question"}, {"role": "assistant", "content": reply}]
+
+
+def _edit_in_place(db):
+    db._write_sql("UPDATE messages SET content='New reply' WHERE session_id='same' AND role='assistant'", ())
+
+
+@pytest.mark.parametrize("rewrite", [
+    lambda db: db.replace_messages("same", _turn("New reply")),
+    lambda db: db.replace_messages("same", _turn("New reply"), archive_dropped=True),
+    lambda db: db.archive_and_compact("same", _turn("New reply")),
+    _edit_in_place,
+], ids=["replace", "archive-dropped", "compact", "in-place"])
+def test_same_length_rewrite_reaches_a_delta_read(inbox, plane, mobile_home, rewrite):
+    """A rewrite that keeps the message count still changes the reply the phone shows."""
+    path = mobile_home / "profiles" / "ops" / "state.db"
+    with SessionDB(db_path=path) as db:
+        db.replace_messages("same", _turn("Old reply"))
+        before = parity(inbox, plane)
+        old = next(row for row in before["sessions"] if row["id"] == "same")
+        assert old["last_assistant_reply"]["preview"] == "Old reply"
+        rewrite(db)
+
+    delta = parity(inbox, plane, before["change_cursor"])
+
+    assert not delta["repair"]
+    assert [row["last_assistant_reply"]["preview"] for row in delta["sessions"]] == ["New reply"]
+    assert delta["sessions"][0]["message_count"] == old["message_count"]
+    assert parity(inbox, plane, delta["change_cursor"])["sessions"] == []
 
 
 def test_sidecar_and_journal_are_required(plane, mobile_home, writer):

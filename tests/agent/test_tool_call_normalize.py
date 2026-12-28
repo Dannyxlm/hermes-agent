@@ -97,6 +97,19 @@ def test_a_card_nested_past_the_depth_limit_is_refused_not_crashed_on(cards_on):
     assert receipt["ok"] is False and "nests deeper" in receipt["errors"][0]["message"]
 
 
+def test_args_too_deep_to_copy_never_count_as_cleared_by_the_policy(monkeypatch):
+    """The copy only saves judging the same args twice. Without one, the policy still decides."""
+    import tools.cards.tool  # registers show_card
+    from tools import calls
+
+    nested = {"x": 1}
+    for _ in range(600):
+        nested = {"x": nested}
+    monkeypatch.setattr(calls, "tool_policy_block", lambda name, args: "blocked by policy")
+    result = calls.handle_function_call("show_card", {"data": nested}, tool_policy_checked=True)
+    assert "blocked by policy" in result
+
+
 def _tool_call(arguments, call_id="toolu_card"):
     from agent.transports.types import ToolCall
     return ToolCall(id=call_id, name="show_card", arguments=arguments)
