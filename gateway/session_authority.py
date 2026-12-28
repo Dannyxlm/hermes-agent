@@ -41,7 +41,7 @@ from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from hermes_cli.route_metrics import rpc_submit_mark, rpc_submit_stage
 from persistence.authority.admissions import AdmissionHold, GateRefusal
 from persistence.authority.vocabulary import STEERING
-from persistence.core.answering import answers_client
+from persistence.core.answering import answers_client, to_thread
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreReplaced
 from storage_errors import is_disk_full_error
 
@@ -456,7 +456,7 @@ class SessionAuthority:
 
     async def resolve(self, actor, ref):
         self.authorize(actor, ref, 'session:read')
-        handle = await asyncio.to_thread(self._handle, ref)
+        handle = await to_thread(self._handle, ref)
         if ref.session_id not in self.sessions:  # retired (mounted again) or deleted (refused) during the read
             self.authorize(actor, ref, 'session:read')
         return handle
