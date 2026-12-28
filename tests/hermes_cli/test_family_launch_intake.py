@@ -40,7 +40,7 @@ async def test_gateway_launch_intake_clears_tools_environment_and_binds_child(tm
             return reply['result']
 
     @asynccontextmanager
-    async def connected():
+    async def connected(**_kwargs):
         assert not set(provenance) & os.environ.keys()
         yield Peer()
 

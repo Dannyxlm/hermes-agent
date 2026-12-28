@@ -93,7 +93,10 @@ _LIVE_IDENTITY_SQL = ("SELECT id, role, content, tool_call_id, tool_calls, messa
                       "WHERE session_id = ? AND active = 1 ORDER BY id LIMIT ?")
 
 
-_SET_COUNTERS_SQL = "UPDATE sessions SET message_count = ?, tool_call_count = ?"
+# Closes a rewrite that replaced or archived rows. The counters can come out unchanged, so the
+# revision that transcript-derived caches and the session journal key on moves here too.
+_SET_COUNTERS_SQL = ("UPDATE sessions SET message_count = ?, tool_call_count = ?, "
+                     "transcript_revision = transcript_revision + 1")
 
 
 _RESET_COUNTERS_SQL = "UPDATE sessions SET message_count = 0, tool_call_count = 0 WHERE id = ?"

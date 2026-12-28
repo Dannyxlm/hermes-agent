@@ -129,6 +129,7 @@ class MessageTurnsMixin(MessageBase):
         scaffold = insert_rows(self._ns(scope), transcript, [replacement])[0] if replacement is not None else None
         transcript.rewind_count += 1
         transcript.recount()
+        self._bump_transcript_revision(scope, session_id)
         return len(rewound), scaffold, target
 
     def retain_refused_turn_for_display(self, session_id: SessionId, *, notice: str, boundary_row_id: Optional[MessageId] = None) -> bool:

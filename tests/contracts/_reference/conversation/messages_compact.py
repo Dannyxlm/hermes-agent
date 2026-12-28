@@ -408,6 +408,7 @@ class MessageCompactMixin(MessageBase):
             inserted = insert_rows(self._ns(scope), transcript, replacement)
             clone_rows(self._ns(scope), transcript, tail)
             transcript.recount()
+            self._bump_transcript_revision(scope, session_id)
             if model_config_patch is not None:
                 self._merge_model_config(scope, session_id, model_config_patch)
             if system_prompt is not None and (session := self._sessions(scope).get(str(session_id))) is not None:

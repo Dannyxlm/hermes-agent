@@ -37,7 +37,8 @@ def test_session_titles_keep_compressed_owners_and_pins_without_polluting_full_p
         ordinary = client.get(path, headers={"If-None-Match": compact.headers["etag"]})
         assert ordinary.status_code == 200
         assert ordinary.json()["sessions"][1]["preview"] == "a private preview"
-        fields = ("id", "profile", "title", "started_at", "pinned", "archived", "_lineage_root_id", "_lineage_ids")
+        fields = ("id", "profile", "title", "started_at", "pinned", "archived", "settled", "settled_at",
+                  "settle_after_run", "_lineage_root_id", "_lineage_ids")
         expected = ordinary.json()
         expected["sessions"] = [{k: r[k] for k in fields if k in r} for r in expected["sessions"]]
         assert compact.json() == expected
@@ -55,7 +56,7 @@ def test_failed_title_audit_keeps_profile_error_and_retries_without_a_write(_iso
     path = "/api/profiles/sessions?profile=default&order=created&titles_only=true"
     with TestClient(app) as client:
         with patch.object(profiles, "_open_session_db_at_path", side_effect=sqlite3.OperationalError("busy")):
-            assert client.get(path).json()["errors"] == [{"profile": "default", "error": "busy"}]
+            assert client.get(path).json()["errors"] == [{"profile": "default", "error": "Could not read the session store. Check the server logs for details."}]
         recovered = client.get(path).json()
         assert recovered["errors"] == []
         assert [row["id"] for row in recovered["sessions"]] == ["chat"]

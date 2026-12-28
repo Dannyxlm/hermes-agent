@@ -33,6 +33,7 @@ NOW = 200000.0
 def fixture_db(path, *, old=False):
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA synchronous=OFF")  # a throwaway file: do not wait for the disk on every statement
     conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, parent_session_id TEXT, "
                  "title TEXT, started_at REAL, ended_at REAL, end_reason TEXT, last_activity_at REAL, "
                  "last_activity_description TEXT, model TEXT)")

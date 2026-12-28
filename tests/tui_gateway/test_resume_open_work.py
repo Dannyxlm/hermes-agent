@@ -50,7 +50,7 @@ def resume(target="tip", **params):
 def test_deferred_open_restores_display_only_when_consumed(resume_store, monkeypatch, source, omit, expected_display_reads):
     from persistence.sqlite.conversation import lineage as sqlite_lineage
     from persistence.sqlite.conversation import messages as sqlite_messages
-    orig_display = sqlite_messages.SQLiteMessageRepository.read_resume_conversations
+    orig_display = sqlite_messages.SQLiteMessageRepository.read_resume_with_prefix
     orig_ancestors = sqlite_lineage.SQLiteLineageRepository.ancestor_display_prefix
     display = Mock()
     ancestors = Mock()
@@ -60,7 +60,7 @@ def test_deferred_open_restores_display_only_when_consumed(resume_store, monkeyp
     def _wrap_ancestors(self, *args, **kwargs):
         ancestors(*args, **kwargs)
         return orig_ancestors(self, *args, **kwargs)
-    monkeypatch.setattr(sqlite_messages.SQLiteMessageRepository, "read_resume_conversations", _wrap_display)
+    monkeypatch.setattr(sqlite_messages.SQLiteMessageRepository, "read_resume_with_prefix", _wrap_display)
     monkeypatch.setattr(sqlite_lineage.SQLiteLineageRepository, "ancestor_display_prefix", _wrap_ancestors)
     response = resume(source=source, defer_history=True, omit_messages=omit)
     assert "result" in response, response
@@ -68,7 +68,7 @@ def test_deferred_open_restores_display_only_when_consumed(resume_store, monkeyp
     assert session["resume_history_ready"].wait(5)
     assert not session.get("resume_history_error")
     assert display.call_count == expected_display_reads
-    assert ancestors.call_count == expected_display_reads
+    assert ancestors.call_count == 0  # the prefix comes with the display read, never as a second one
     assert session["history"][-1]["content"] == "fixture continuation"
     assert response["result"]["messages"] == []
     if omit:

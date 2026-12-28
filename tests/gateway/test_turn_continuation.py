@@ -245,7 +245,7 @@ def test_a_worker_process_runs_a_follow_up_as_finite(chat, monkeypatch):
     live = SimpleNamespace(source=SimpleNamespace(user_id="human", chat_id="c"), route=chat.route)
     authority = SimpleNamespace(sessions={"chat": live}, runner=None, profile_id=str(chat.home))
     for row, finite in ((follow_up, True), (plain, False)):
-        frame = _bootstrap(authority, SessionRef(str(chat.home), "chat"), row, policy, {"execution_id": "x"})
+        frame = _bootstrap(authority, SessionRef(str(chat.home), "chat"), row, policy, {"execution_id": "x", "session_id": "chat"})
         assert json.loads(frame["policy"]["request_json"])["turn_v1"]["finite"] is finite
 
 

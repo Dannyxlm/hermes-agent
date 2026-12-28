@@ -17,7 +17,7 @@ from tests.waiting import wait_until
 
 pytestmark = [pytest.mark.platforms("posix"), pytest.mark.usefixtures("child_env")]
 
-_LOST = "earlier execute_code calls is gone"
+_LOST = "state from earlier calls was lost"
 
 
 @pytest.fixture
@@ -179,12 +179,12 @@ def test_the_chat_whose_kernel_was_evicted_is_told_once(config):
     config["max_session_kernels"] = 4
     _cell("rows = 1")
     for index in range(4):
-        assert "warning" not in _cell("rows = 2", f"other-{index}")
+        assert "note" not in _cell("rows = 2", f"other-{index}")["kernel"]
     told = _cell("print(rows)")
     assert "NameError" in told["error"]
-    assert _LOST in told["warning"]
-    assert "make room" in told["warning"]
-    assert "warning" not in _cell("rows = 3")
+    assert _LOST in told["kernel"]["note"]
+    assert "other sessions needed kernels" in told["kernel"]["note"]
+    assert "note" not in _cell("rows = 3")["kernel"]
 
 
 def _kill_between_cells(config):
@@ -206,7 +206,7 @@ def _go_idle(config):
 
 
 @pytest.mark.parametrize("lose, reason", [
-    (_kill_between_cells, "process died"),
+    (_kill_between_cells, "had exited"),
     (lambda config: _cell("import os; os._exit(3)"), "process died"),
     (_time_out, "timed out"),
     (lambda config: _cell("import sys; sys.exit(0)"), "sys.exit"),
@@ -217,8 +217,8 @@ def test_the_reply_after_a_loss_says_so(config, lose, reason):
     lose(config)
     told = _cell("print('rows' in globals())")
     assert told["output"].strip() == "False"
-    assert _LOST in told["warning"]
-    assert reason in told["warning"]
+    assert _LOST in told["kernel"]["note"]
+    assert reason in told["kernel"]["note"]
 
 
 def test_asked_for_resets_are_not_reported_as_losses(config):
@@ -226,7 +226,7 @@ def test_asked_for_resets_are_not_reported_as_losses(config):
     config["max_session_kernels"] = 1
     _cell("rows = 1")
     _cell("pass", "chat-b")  # evicts chat-a
-    assert "warning" not in _cell("pass", reset=True)
+    assert "note" not in _cell("pass", reset=True)["kernel"]
     _cell("pass", "chat-b")
     clear_session("chat-a")  # /new
-    assert "warning" not in _cell("pass")
+    assert "note" not in _cell("pass")["kernel"]

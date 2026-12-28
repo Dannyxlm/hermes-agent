@@ -1263,7 +1263,7 @@ def _positive_int(raw: Any) -> Optional[int]:
     """``int(raw)`` when positive, else None."""
     try:
         parsed = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: YAML .inf
         return None
     return parsed if parsed > 0 else None
 
@@ -1353,6 +1353,8 @@ def _parse_compression_config(agent, _agent_cfg) -> CompressionSettings:
         tail_mode=str(cfg.get("tail_mode", "lean")).strip().lower(),
         # Actionable user messages guaranteed to survive in the tail (default 1, floor 1).
         min_tail_users=max(1, _parse_config_int(cfg.get("min_tail_user_messages", 1), 1)),
+        # Chars of history one summary call may read; None = the compressor's built-in cap.
+        summary_input_max_chars=_positive_int(cfg.get("summary_input_max_chars")),
         max_attempts=min(max_attempts, 10),
         # Opt-in proactive tool-result prune trigger (0 = disabled; negatives = disabled).
         proactive_prune_tokens=max(0, _parse_config_int(cfg.get("proactive_prune_tokens", 0), 0)),

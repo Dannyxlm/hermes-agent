@@ -491,10 +491,12 @@ def test_model_options_ignores_auth_json_token_churn_but_rebuilds_on_inventory_o
         "providers": {"anthropic": {"access_token": "tok-1", "expires_at": 1000, "request_count": 1, "updated_at": 100}},
         "credential_pool": {"anthropic": [{"id": "a1", "priority": 0, "access_token": "tok-1", "last_used": 100}]},
     }))
+    from hermes_cli.inventory import ConfigContext
     context = SimpleNamespace(current_provider="anthropic", current_model="sonnet")
     builds = []
     monkeypatch.setattr(server, "_profile_home", lambda name: home if name == "work" else None)
-    monkeypatch.setattr(server, "_model_picker_context", lambda agent: context)
+    monkeypatch.setattr(server, "_model_picker_context",
+                        lambda agent: ConfigContext(context.current_provider, context.current_model, "", {}, []))
     monkeypatch.setattr(server, "_MODEL_OPTIONS_CACHE", {}, raising=False)
     monkeypatch.setattr(server, "_MODEL_OPTIONS_FILE_REVISIONS", {}, raising=False)
     monkeypatch.setattr("hermes_cli.inventory.build_model_options_payload", lambda ctx, **kw: (

@@ -153,8 +153,11 @@ def test_second_interruption_preserves_original_recovery_snapshot(tmp_path, monk
     snapshots = tmp_path / "snapshots"
     real_write, real_copytree = smt.atomic_write_text, batch.shutil.copytree
     first, second = KeyboardInterrupt("first"), KeyboardInterrupt("second")
+    real_mkdtemp = batch.tempfile.mkdtemp
 
     def snapshot_dir(**kwargs):
+        if kwargs.get("prefix") != "skill_batch_":  # the restore stages its copy in a folder of its own
+            return real_mkdtemp(**kwargs)
         snapshots.mkdir()
         return str(snapshots)
 

@@ -75,7 +75,7 @@ def test_oneshot_oversized_batch_reports_remaining_budget_without_charging(onesh
     parent = SimpleNamespace(_oneshot_children_spawned=0)
     err = delegate_tool._oneshot_spawn_budget(parent, 3)
     assert err is not None and "exhausted" not in err
-    assert "asks for 3" in err and "only 2 of 2 remain" in err and "at most 2 tasks" in err
+    assert "3 runnable, 2 remaining" in err and "No subagents started" in err and "smaller batch" in err
     assert parent._oneshot_children_spawned == 0
     assert delegate_tool._oneshot_spawn_budget(parent, 2) is None
     assert parent._oneshot_children_spawned == 2

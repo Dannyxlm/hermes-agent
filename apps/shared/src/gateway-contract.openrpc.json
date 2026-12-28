@@ -55684,6 +55684,21 @@
         "title": "RuntimeDescribeResult",
         "type": "object"
       },
+      "RuntimeHandoffPayload": {
+        "additionalProperties": false,
+        "description": "``compute_host_detach.jittered_handoff_advisory``: a restart is coming and this client has no turn\nrunning; reconnect after ``reconnect_delay_ms``.",
+        "properties": {
+          "reconnect_delay_ms": {
+            "title": "Reconnect Delay Ms",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reconnect_delay_ms"
+        ],
+        "title": "RuntimeHandoffPayload",
+        "type": "object"
+      },
       "SecretRequestParams": {
         "additionalProperties": false,
         "properties": {
@@ -76617,6 +76632,18 @@
           "name": "payload",
           "schema": {
             "$ref": "#/components/schemas/ReviewSummaryPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "runtime.handoff",
+      "summary": "The gateway hands its running work to the next one; an idle client reconnects after the given delay.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/RuntimeHandoffPayload"
           }
         }
       ]

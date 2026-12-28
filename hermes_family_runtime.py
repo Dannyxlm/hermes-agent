@@ -1,10 +1,17 @@
 """Snapshots of already-resident execution objects. Never import or recover a registry on a read."""
+from functools import cache
 from pathlib import Path
 import sys
 
 
 def resident_signals(homes, *, can_stop_helper=lambda agent: False, can_stop_process=lambda process: False):
-    by_home = {str(Path(home).resolve()): profile for profile, home in homes.items()}
+    # Processes share a handful of homes. Avoid repeating filesystem work
+    # under the registry lock, without retaining symlink targets across polls.
+    @cache
+    def resolved(home):
+        return str(Path(home).resolve())
+
+    by_home = {resolved(home): profile for profile, home in homes.items()}
     signals = {}
     module = sys.modules.get("agent.subagents.registry")
     if module is not None:
@@ -25,7 +32,7 @@ def resident_signals(homes, *, can_stop_helper=lambda agent: False, can_stop_pro
             processes = list(registry._running.values()) + list(registry._finished.values())
             for process in processes:
                 home = process.owner_profile_home
-                profile = by_home.get(str(Path(home).resolve())) if home else None
+                profile = by_home.get(resolved(home)) if home else None
                 if profile is None:
                     continue
                 cause = None

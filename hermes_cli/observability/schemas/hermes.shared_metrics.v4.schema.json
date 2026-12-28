@@ -3791,6 +3791,7 @@
               "enum": [
                 "bot_room",
                 "browser",
+                "cards",
                 "catalog",
                 "clarify",
                 "code_execution",
@@ -5860,6 +5861,7 @@
                 "set_theme",
                 "setup_beat",
                 "setup_choose",
+                "show_card",
                 "show_tip",
                 "skill_manage",
                 "skill_view",

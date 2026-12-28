@@ -11,6 +11,7 @@ import sys
 from threading import Lock
 import time
 
+from persistence.conversation.mobile import widget_source_eligible
 from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
 from persistence_assembly import mobile_reads, open_persistence_reader
 
@@ -42,10 +43,6 @@ _CUT_TTL_SECONDS = 60
 # opt into negotiated page_size up to MAX_PAGE_SIZE via query parameter.
 DEFAULT_PAGE_SIZE = 100
 MAX_PAGE_SIZE = 500
-# Exactly the app's ``SessionSourcePolicy.inboxEligible``: the phone drops every other source from
-# its Inbox, so sending one only costs pages and moves the revision. Not the change cursor's
-# ``INBOX_SOURCES``, which omits ``gui`` and decides when to notify rather than what to list.
-_INBOX_SOURCES = frozenset({"cli", "codex", "desktop", "gateway", "gui", "local", "tui", "webui", "mobile"})
 
 # Process-local, bounded by served stores; never retains a connection or grant.
 _PROJECTIONS = OrderedDict()
@@ -133,11 +130,6 @@ def _cursor_offset(cursor, grant, revision, epoch, *, page_size=None):
     return value["offset"], cursor_page_size
 
 
-def _inbox_eligible(row):
-    source = row.get("source")
-    return isinstance(source, str) and source.strip().lower() in _INBOX_SOURCES
-
-
 def _replies(rows, signature):
     latest = {r[0]: (r[-2], r[-1]) for r in signature if r[-2] is not None}
     result = {}
@@ -202,22 +194,31 @@ def _retained(home, revision):
 
 
 def _projection(db, home, *, sidecar=None):
-    with _home_lock(home):
-        stamp = _store_stamp(home)
+    # Opening a reader can materialize an empty WAL. Stamp after open but
+    # before pinning so a post-pin commit cannot label this cut as current.
+    db.ready()
+    stamp = _store_stamp(home)
+    reads = mobile_reads(db)
+    with reads.widget_snapshot(track_signature=True):
         with _PROJECTION_LOCK:
             cut = _PROJECTIONS.get(home)
         signature = (
             cut.signature
             if cut is not None and stamp is not None and cut.stamp == stamp
-            else mobile_reads(db).widget_signature()
+            else reads.widget_signature()
         )
         if cut is None or cut.signature != signature:
+            # The listing keeps the root source when it projects compression tips.
+            # Empty sources would mean "all" to SessionQuery. Fall back to the
+            # post-filter alone for pathological numbers of legacy spellings.
+            sources = tuple(sorted({r[2] for r in signature if widget_source_eligible(r[2])}))
             rows = db.sessions.listing_rows(
-                SessionQuery(order=SessionOrder.LAST_ACTIVE, settled="exclude"),
-                SessionWindow(limit=None), compact_rows=True,
-            )
+                SessionQuery(order=SessionOrder.LAST_ACTIVE, settled="exclude",
+                             sources=sources if len(sources) <= 900 else None),
+                SessionWindow(limit=None), compact_rows=True, include_preview=False,
+            ) if sources else []
             # Before replies, attention, revision and paging: a cron-only write must leave all four as they were.
-            rows = [row for row in rows if _inbox_eligible(row)]
+            rows = [row for row in rows if widget_source_eligible(row.get("source"))]
             cut = _Projection(signature, rows, _replies(rows, signature))
         attention = (
             sidecar_page_attention(cut.rows, home, sidecar)
@@ -277,11 +278,11 @@ def inbox_snapshot(store, token, cursor=None, *, page_size=None, read_plane=Fals
 
     def _compute():
         if read_plane:
-            with open_persistence_reader(path) as db, mobile_reads(db).widget_snapshot():
+            with _home_lock(home), open_persistence_reader(path) as db:
                 return _projection(db, home, sidecar=sidecar)
         from . import server
         with server._session_profile_runtime_scope({"profile_home": str(home)}, hydrate_secrets=False):
-            with open_persistence_reader(path) as db, mobile_reads(db).widget_snapshot():
+            with _home_lock(home), open_persistence_reader(path) as db:
                 return _projection(db, home)
 
     if cursor is not None:

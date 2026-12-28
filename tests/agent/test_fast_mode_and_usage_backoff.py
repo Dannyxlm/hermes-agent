@@ -83,6 +83,7 @@ def test_account_usage_halts_repeated_401_polls_until_credential_refresh_while_r
     calls: list[str] = []
 
     monkeypatch.setattr(account_usage, "resolve_anthropic_token", lambda: current_token[0])
+    monkeypatch.setattr("agent.allowance.anthropic.anthropic_usage_token", lambda: current_token[0])
     monkeypatch.setattr(account_usage, "_refresh_anthropic_usage_token", lambda _stale: None)
 
     def _fake_get_payload(token: str) -> dict:
@@ -172,7 +173,7 @@ def test_account_usage_readonly_backoff_never_calls_pool_select_and_isolates_ide
 
     calls: list[tuple[str, str | None]] = []
 
-    def _fake_codex_ro(base_url, api_key):
+    def _fake_codex_ro(base_url, api_key, _attempt=None):
         token = api_key or entry_a.runtime_api_key
         calls.append(("codex", token))
         if token == entry_a.runtime_api_key:

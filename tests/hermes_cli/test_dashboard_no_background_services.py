@@ -15,6 +15,8 @@ def test_mobile_push_disabled_when_no_background_services_set(tmp_path, monkeypa
     assert methods_mobile_push._mobile_push_service() is None if hasattr(methods_mobile_push, "os") else True
 
     class FakeStore:
+        remote_start_scope = "continuations"
+
         def __init__(self, *a, **kw):
             pass
 
