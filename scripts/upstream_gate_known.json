@@ -106,7 +106,6 @@
   "tests/hermes_cli/test_browse_read_single_connection.py::test_browse_leaves_the_process_init_error_alone[_lagging-None]": "sqlite3.OperationalError: error in trigger session_projection_update after drop column: no such column: OLD.last_read_at",
   "tests/hermes_cli/test_browse_read_single_connection.py::test_store_still_behind_after_the_catch_up_is_refused_by_name": "sqlite3.OperationalError: error in trigger session_projection_update after drop column: no such column: OLD.last_read_at",
   "tests/hermes_cli/test_cli_parser_lazy_imports.py::test_single_subcommand_target_routing_rules": "AssertionError: assert {'acp', 'appr...bundles', ...} == frozenset({'a...undles', ...}) Extra items in the left set: 'la",
-  "tests/hermes_cli/test_doctor.py": "unstable, failed 1 of 2 runs",
   "tests/hermes_cli/test_external_systemd_unit.py::test_generated_outdated_unit_still_refreshes[True]": "assert False + where False = <function refresh_systemd_unit_if_needed at 0x7f093e9f6b90>(system=True) + where <function ",
   "tests/hermes_cli/test_external_systemd_unit.py::test_legacy_generated_unit_still_refreshes[--profile example gateway run]": "AssertionError: expected call not found. Expected: mock(system=True, run_as_user='service') Actual: mock(system=True, ru",
   "tests/hermes_cli/test_external_systemd_unit.py::test_legacy_generated_unit_still_refreshes[gateway run --replace]": "AssertionError: expected call not found. Expected: mock(system=True, run_as_user='service') Actual: mock(system=True, ru",
