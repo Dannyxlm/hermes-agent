@@ -101,6 +101,17 @@ def test_container_backend_task_leaves_host_store_untouched(tmp_path, manager, c
     ("make check >&2x", True),
     ("make check > /dev/null.txt", True),
     ("rm a.txt 2>/dev/null", True),
+    ("curl -s -o /dev/null http://localhost", False),
+    ("git -C . log --oneline 2>&1", False),
+    # Silenced, but the command itself writes or deletes.
+    ("echo new | tee a.txt >/dev/null", True),
+    ("echo more >> a.txt 2>/dev/null", True),
+    ("bash -c 'rm a.txt' 2>/dev/null", True),
+    ("(/bin/rm -f a.txt) 2>&1", True),
+    ("find . -name a.txt -delete 2>/dev/null", True),
+    ("sed -E -i s/x/y/ a.txt 2>&1", True),
+    ("git -C . reset --hard 2>&1", True),
+    ("""python3 -c "open('a.txt', 'w')" 2>&1""", True),
 ])
 def test_only_a_redirect_that_can_write_a_file_takes_a_checkpoint(tmp_path, monkeypatch, manager, command, snapshots):
     """``2>&1`` and ``>/dev/null`` overwrite nothing, so they do not cost the command a snapshot."""
