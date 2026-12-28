@@ -399,7 +399,8 @@ def test_a_gateway_whose_turns_never_pause_keeps_its_full_collections_flat(monit
         for _ in range(4):
             grow()
         unfrozen, flat = _fastest(gc.collect), []
-        _rss(monkeypatch, 1_000_000 + mem_trim.FULL_THAW_RSS_DELTA_KIB)  # and past the soft bound
+        _rss(monkeypatch, 1_000_000 + mem_trim.FULL_THAW_RSS_DELTA_KIB)  # and past both soft bounds
+        monkeypatch.setattr(mem_trim, "_refreeze_count", mem_trim.MAX_REFREEZES_BEFORE_THAW)
         for _ in range(4):
             grow()
             monitor.collection(2, 0.4)
