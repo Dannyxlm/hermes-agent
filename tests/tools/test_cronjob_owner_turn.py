@@ -121,6 +121,8 @@ SUBMITS = {  # what each client or producer sends the gateway -> whether the own
     "bot, not finite": ({"turn_author": BOT}, False),
     "another person": ({"turn_author": {"id": "cli:alice", "name": "Alice", "is_bot": False}}, False),
     "voice": ({"voice_turn": True}, False), "hidden": ({"display_kind": "hidden"}, False),
+    "live voice": ({"surface": "voice-live", "voice_context": "User: hi", "clarify_batch": True}, False),
+    "spoken aside": ({"voice_aside": {"spoken": True, "mode": "live"}}, False), "from the HUD": ({"surface": "hud"}, True),
 }
 
 
@@ -158,6 +160,58 @@ async def test_through_the_gateways_admission_and_turn_runner(tmp_path, monkeypa
     assert seen == {rid: typed for rid, (_, typed) in SUBMITS.items()}
     assert authors["typed"]["is_bot"] is False  # the stand-in turn really carried one
     assert prompt_suggestion._owner_typed_var.get() is False
+
+
+@pytest.mark.asyncio
+async def test_a_steer_left_over_when_the_turn_ends_does_not_run_as_the_owners(tmp_path, monkeypatch):
+    """The real ``GatewayRunner._run_agent`` runs a late steer as a second turn inside the same admission."""
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from gateway.session_controls import AuthorityConnection
+    from tests.gateway.test_queued_followup_processing_hooks import HookRecordingAdapter, _install_fake_agent, _make_runner
+    from tests.gateway.test_surface_admission import _authority
+    runs = []
+
+    class Agent:
+        def __init__(self, **kwargs):
+            self.tools, self.platform = [], "tui"
+
+        def run_conversation(self, message, conversation_history=None, task_id=None, **kwargs):
+            self._turn_author = kwargs.get("turn_author")
+            runs.append(prompt_suggestion.typed_by_viewer(self))
+            late = {"pending_steer": "someone's late words"} if len(runs) == 1 else {}
+            return {"final_response": "ok", "messages": [], "api_calls": 1, **late}
+    _install_fake_agent(monkeypatch, tmp_path, Agent)
+    runner = _make_runner(HookRecordingAdapter())
+    local = SessionSource(platform=Platform.LOCAL, chat_id="c", user_id="owner", chat_type="dm")
+
+    async def answer(event):
+        await runner._run_agent(message=event.text, context_prompt="", history=[], source=local, session_id="s1",
+                                session_key="agent:main:local:dm:c")
+        return "ok"
+    authority = await _authority(tmp_path, monkeypatch, answer)
+    connection = AuthorityConnection(authority, object(), {"user_id": "owner"})
+    authority.sessions["s"].source.user_id = connection.actor.subject
+    try:
+        await connection.dispatch({"id": 1, "method": "session.resume", "params": {"session_id": "s"}})
+        await connection.dispatch({"id": 2, "method": "prompt.submit", "params": {
+            "session_id": "s", "submission_id": "r1", "text": "typed"}})
+        await authority.sessions["s"].task
+    finally:
+        await connection.close()
+    assert runs == [True, False]
+
+
+@pytest.mark.parametrize("params, typed", [
+    ({}, True), ({"voice_turn": True}, False), ({"surface": "voice-live"}, False),
+    ({"voice_aside": {"spoken": True, "mode": "live"}}, False)])
+def test_the_legacy_server_marks_only_typed_submits(monkeypatch, params, typed):
+    from tui_gateway import server
+    sent = {}
+    monkeypatch.setattr(server, "_dispatch_submit_isolated", lambda *a, **k: sent.update(k) or {"result": {}})
+    monkeypatch.setattr(server, "_invalidate_gateway_caches", lambda *a: None)
+    server._dispatch_admitted_submit("1", "sid", {}, params, "hi", None, None, None, None, None, None, True, None, {}, None)
+    assert sent["interactive_submit"] is typed
 
 
 def test_a_claim_is_the_owners_only_when_every_row_in_it_is():
