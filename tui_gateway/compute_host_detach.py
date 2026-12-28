@@ -117,7 +117,7 @@ def jittered_handoff_advisory(
         raise ValueError(f"invalid reconnect window: {min_ms}..{max_ms} ms")
     delay = (rng or random).randint(min_ms, max_ms)
     return {"jsonrpc": "2.0", "method": "event",
-            "params": {"type": "runtime.handoff", "reconnect_delay_ms": delay}}
+            "params": {"type": "runtime.handoff", "payload": {"reconnect_delay_ms": delay}}}
 
 
 # ── adoption secret ──────────────────────────────────────────────────────────

@@ -1044,6 +1044,18 @@ class GroupsChangedPayload(OpenPayload):
     broadcast_id: str | None = None
 
 
+# ── runtime.handoff (off by default: ``compute_host_detach.reattach_enabled``) ─────────────────
+
+
+class RuntimeHandoffPayload(Payload):
+    """``compute_host_detach.jittered_handoff_advisory``: a restart is coming and this client has no turn
+    running; reconnect after ``reconnect_delay_ms``."""
+
+    reconnect_delay_ms: int
+
+
+event("runtime.handoff", RuntimeHandoffPayload,
+      doc="The gateway hands its running work to the next one; an idle client reconnects after the given delay.")
 event("groups.changed", GroupsChangedPayload,
       doc="A Group Chat log, task or live status moved; an open room re-reads its log delta and groups.state.")
 event("provider.auth.changed", ProviderAuthChangedPayload,
@@ -1059,7 +1071,7 @@ __all__ = [
     "PetChangedPayload", "PetGenerateProgressPayload", "PetHatchProgressPayload", "PreviewClosePayload",
     "PreviewOpenPayload", "PreviewRestartProgressPayload", "ProfileSessionsChangePayload",
     "ProjectsChangedPayload", "PromptSuggestionPayload", "ProviderAuthChangedPayload", "ReactionPayload", "ResumePhaseStatus",
-    "ReviewSummaryPayload", "SessionControlSnapshot", "SessionControlUpdatePayload",
+    "ReviewSummaryPayload", "RuntimeHandoffPayload", "SessionControlSnapshot", "SessionControlUpdatePayload",
     "SessionReclaimedPayload", "SessionResumeProgressPayload", "SessionTitlePayload",
     "SessionUsagePayload", "SessionsChangedPayload",
     "SetupReadyPayload", "SideAgentCompletePayload", "SkinPayload", "StatusUpdatePayload",
