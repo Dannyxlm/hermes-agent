@@ -8,6 +8,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from cron.delivery_outcome import this_runs_delivery_error
+
 logger = logging.getLogger(__name__)
 
 
@@ -104,7 +106,7 @@ def settle_receipt(home: Path, producer: dict, expected: str, target: str | None
         if not job.get("last_status"):
             return False
         queued.pop(receipt_target)
-        error = job.get("last_delivery_error")
+        error = this_runs_delivery_error(job)
         if status == "failed":
             error_detail = detail or "scheduled wake terminal outcome unverified"
             error = f"{error}; {receipt_target}: {error_detail}" if error else f"{receipt_target}: {error_detail}"

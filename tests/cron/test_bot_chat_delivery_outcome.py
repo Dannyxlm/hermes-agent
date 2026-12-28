@@ -242,3 +242,25 @@ def test_superseded_terminal_record_is_not_rewritten_each_tick(owner_home, bot_r
     assert pending.read_pending(old_key) == saved
     assert writes == []
     assert len(admitted) == 2
+
+
+@pytest.mark.parametrize("status", ["settled", "failed"])
+def test_an_earlier_runs_delivery_error_is_not_charged_to_this_run(owner_home, bot_run, status):
+    """A queued run keeps the previous error on display; settling reports only its own send."""
+    home, _db = owner_home
+    _run, admitted = bot_run
+    job = jobs.create_job("", "5m", script="wake.py", no_agent=True, deliver="bot-chat")
+    jobs.mark_job_run(job["id"], True, delivery_error="earlier send unanswered")
+    scheduler.run_one_job(jobs.get_job(job["id"]))
+    assert jobs.get_job(job["id"])["last_status"] == "delivery_queued"
+    terminal(home, admitted[-1], status=status)
+    pending.drain_legacy_pending()
+    saved = jobs.get_job(job["id"])
+    outcome = executions.latest_execution(job["id"])["delivery_outcome"]
+    if status == "settled":
+        assert (saved["last_status"], saved["last_delivery_error"], outcome) == ("ok", None, "delivered")
+    else:
+        assert (saved["last_status"], outcome) == ("delivery_failed", "failed")
+        assert "interrupted" in saved["last_delivery_error"]
+        assert "earlier send" not in saved["last_delivery_error"]
+    assert len(admitted) == 1

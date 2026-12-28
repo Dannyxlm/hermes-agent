@@ -50,6 +50,17 @@ def _entry_owned_by_delivery_queue(key: str, value: object, execution_id: str) -
     return False
 
 
+def this_runs_delivery_error(job: dict) -> Optional[str]:
+    """The delivery error the job's current run recorded itself, None while it only queued.
+
+    ``delivery_queued`` is booked only for a run without a delivery error, and that run leaves the
+    previous run's ``last_delivery_error`` on display until a send finishes
+    (``cron.jobs._record_run_outcome``). Settling must not charge that error to this run: one
+    failure would mark every later queued delivery failed, though each one arrived.
+    """
+    return None if job.get("last_status") == "delivery_queued" else job.get("last_delivery_error")
+
+
 def _merge_delivery_error(existing: Optional[str], incoming: Optional[str]) -> Optional[str]:
     from cron.jobs_error_text import sanitize_persisted_error
 
@@ -110,7 +121,7 @@ def _settle_job_record(
 
         prev_status = job.get("last_status")
         prev_error = job.get("last_delivery_error")
-        merged_error = _merge_delivery_error(prev_error, delivery_error)
+        merged_error = _merge_delivery_error(this_runs_delivery_error(job), delivery_error)
 
         status = prev_status
         if status in ("delivery_queued", "delivery_failed"):

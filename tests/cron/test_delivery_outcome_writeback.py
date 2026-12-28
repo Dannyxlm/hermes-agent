@@ -14,7 +14,8 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 
 @pytest.mark.parametrize("drain_timing", ["after_run", "before_bookkeeping"])
 @pytest.mark.parametrize("transport_ok", [True, False], ids=["sent", "refused"])
-def test_drained_delivery_outcome_is_written_back(tmp_path, monkeypatch, transport_ok, drain_timing):
+@pytest.mark.parametrize("earlier_error", [None, "earlier send refused"], ids=["clean", "after_failure"])
+def test_drained_delivery_outcome_is_written_back(tmp_path, monkeypatch, transport_ok, drain_timing, earlier_error):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     config = GatewayConfig()
     config.platforms[Platform.TELEGRAM] = PlatformConfig(enabled=True)
@@ -40,6 +41,9 @@ def test_drained_delivery_outcome_is_written_back(tmp_path, monkeypatch, transpo
         monkeypatch.setattr(delivery_queue, "enqueue", enqueue_then_drain)
 
     job = jobs.create_job(prompt="p", schedule="every 1h", deliver="telegram:fixture")
+    if earlier_error:
+        jobs.mark_job_run(job["id"], True, delivery_error=earlier_error)
+        job = jobs.get_job(job["id"])
     scheduler.run_one_job(job)
     if drain_timing == "after_run":
         assert sent == [], "the run only queues; the gateway drain sends"
@@ -54,4 +58,5 @@ def test_drained_delivery_outcome_is_written_back(tmp_path, monkeypatch, transpo
     else:
         assert saved["last_status"] == "delivery_failed"
         assert "transport refused" in saved["last_delivery_error"]
+        assert "earlier send" not in saved["last_delivery_error"]
         assert row["delivery_outcome"] == "failed"
