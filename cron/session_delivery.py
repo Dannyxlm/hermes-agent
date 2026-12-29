@@ -18,6 +18,11 @@ logger = logging.getLogger(__name__)
 # lane waits for the owner loop (``gateway.session_cron.deliver_to_local_chat``).
 LOCAL_CHAT_HANDOFF_SECONDS = 60.0
 
+#: The request id of a wake's admission: this, then its pending record's id.
+WAKE_REQUEST_PREFIX = "cron-session:"
+#: A wake held this long behind a lost turn is dropped at the next start instead of run late.
+WAKE_EXPIRES_S = 24 * 3600
+
 
 def session_target(token: str) -> str | None:
     """Recognize the reserved session token without normalizing the identifier."""
@@ -69,6 +74,33 @@ def _delivery_key(home: Path, job: dict, session_id: str, for_failure: bool) -> 
     return hashlib.sha256(json.dumps(
         [str(home), job.get("id"), str(run_id), session_id, for_failure],
         separators=(",", ":")).encode()).hexdigest()
+
+
+def admitted_wake(home: Path, admission) -> dict | None:
+    """The scheduler's own pending record of the wake *admission* carries, else None.
+
+    Any client can type the ``cron-session:`` request id, so the id alone proves nothing: the record
+    this profile's scheduler saved before submitting must name the same chat, admission and exact text."""
+    prefix, _, key = str(admission.request_id).partition(":")
+    if prefix + ":" != WAKE_REQUEST_PREFIX or re.fullmatch(r"[0-9a-f]{64}", key) is None:
+        return None
+    try:
+        record = json.loads((home / "cron" / "bot_chat_pending" / f"{key}.json").read_text(encoding="utf-8-sig"))
+        if (record["id"] != key or record["target_session_id"] != admission.target_session_id
+                or _delivery_key(home, record["job"], record["session_id"], bool(record.get("for_failure"))) != key
+                or record.get("admission_id") not in (None, admission.admission_id)):
+            return None
+        # ``local_operator_v1`` is the owner's own stamp on a wake into another login's chat.
+        sent = {k: v for k, v in admission.payload.items() if k != "local_operator_v1"}
+        return record if sent == {"text": wake_message(record["job"], record["content"]), "finite": True} else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None  # no readable record: treated like any other client's turn
+
+
+def wake_missed(record: dict, now: float) -> bool:
+    """Whether a wake has waited so long that running it now would act on out-of-date instructions."""
+    queued_ns = record.get("sequence")
+    return type(queued_ns) is int and now - queued_ns / 1e9 > WAKE_EXPIRES_S
 
 
 def _wake_subject(home: Path, session_id: str, *, host_unstamped: bool = False) -> str | None:
@@ -162,7 +194,7 @@ async def _wake_rpc(home: Path, record: dict, save) -> dict | None:
             record.update(status="claimed", target_session_id=target)
             await asyncio.to_thread(save)
             return await client.rpc("prompt.submit", session_id=target,
-                submission_id="cron-session:" + record["id"], queued=True, finite=True,
+                submission_id=WAKE_REQUEST_PREFIX + record["id"], queued=True, finite=True,
                 text=wake_message(record.get("job") or {}, record["content"]))
     finally:
         reset_hermes_home_override(token)
