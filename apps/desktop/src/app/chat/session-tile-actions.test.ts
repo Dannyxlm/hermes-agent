@@ -171,6 +171,19 @@ describe('useSessionTileActions sleep/wake session recovery', () => {
     expect(requestGatewayMock).toHaveBeenCalledExactlyOnceWith(mode === 'steer' ? 'session.steer' : 'session.redirect', { session_id: RUNTIME_SESSION_ID, text: 'keep correction' })
   })
 
+  it.each(['interrupt', 'steer'] as const)('marks only typed tile %s text with its surface', async mode => {
+    requestGatewayMock.mockResolvedValue({ status: 'queued' })
+    const { result } = renderTileActions()
+    await act(async () => {
+      await result.current.steerPrompt('typed', mode, undefined, true)
+      await result.current.steerPrompt('a button', mode)
+      await result.current.injectHiddenPrompt('a hidden note')
+    })
+    expect(requestGatewayMock.mock.calls.map(([, params]) => [params.text, params.surface])).toEqual([
+      ['typed', 'desktop'], ['a button', undefined], ['a hidden note', undefined]
+    ])
+  })
+
   // #141644: a correction the owner refused before any agent saw it hands the words back (false)
   // so the composer re-queues them, instead of throwing a "prompt failed" that drops them.
   it('hands back a tile correction the owner refused undelivered', async () => {

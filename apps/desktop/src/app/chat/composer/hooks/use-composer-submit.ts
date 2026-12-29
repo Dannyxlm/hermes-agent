@@ -1033,7 +1033,7 @@ export function useComposerSubmit({
     }
 
     void Promise.resolve()
-      .then(() => onSteer(frozen.transportText, mode))
+      .then(() => onSteer(frozen.transportText, mode, undefined, true))
       .then(accepted => {
         if (!accepted) {
           keep()

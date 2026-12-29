@@ -309,6 +309,8 @@ export class JsonRpcRequestChannel {
   private backendReplySurface = false
   /** The bound generation's canonical owner admits `clarify_batch` on `prompt.submit` (`client.capabilities`). */
   private backendClarifyBatch = false
+  /** The bound generation's canonical owner admits `surface` on a steer or redirect (`client.capabilities`). */
+  private backendCorrectionSurface = false
   /** The generation the client label was announced on: once per connection, not per `gateway.ready`. */
   private announcedTo: JsonRpcTransport | null = null
   /** The bound generation's backend keeps `client.activity` reports (`client.capabilities`). */
@@ -390,6 +392,11 @@ export class JsonRpcRequestChannel {
     return this.backendClarifyBatch
   }
 
+  /** Whether the bound generation's canonical owner admits `surface` on `session.steer` / `session.redirect`. */
+  get correctionSurface(): boolean {
+    return this.backendCorrectionSurface
+  }
+
   /** Whether the bound generation's backend keeps `client.activity` reports; a client sends none otherwise. */
   get clientActivity(): boolean {
     return this.backendClientActivity
@@ -432,6 +439,7 @@ export class JsonRpcRequestChannel {
     this.backendCountsDeclines = false
     this.backendReplySurface = false
     this.backendClarifyBatch = false
+    this.backendCorrectionSurface = false
     this.backendClientActivity = false
     this.backendClientActivityConnection = false
     this.backendProjectSessionsPaging = false
@@ -852,6 +860,7 @@ export class JsonRpcRequestChannel {
     const hadClientActivityConnection = this.backendClientActivityConnection
     this.backendCountsDeclines = result?.declines_not_shown === true
     this.backendClarifyBatch = result?.canonical_clarify_batch === true
+    this.backendCorrectionSurface = result?.canonical_correction_surface === true
     this.backendClientActivity = result?.client_activity === true
     this.backendClientActivityConnection = result?.client_activity_connection === true
     this.backendProjectSessionsPaging = result?.project_sessions_paging === true

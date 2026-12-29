@@ -265,7 +265,11 @@ cached agent/system prompt. Other config keys are not handled by this adapter.
 
 `session.steer` and `session.redirect` require `session_id`, `text`, and the current
 `execution_generation`, plus authenticated session-control rights. Optional
-`profile` must match the authority. Controls target the existing running agent:
+`profile` must match the authority. Optional `surface` (`desktop`, `tui` or `cli`)
+names the composer a person typed the text in; send it for typed text only, and only
+where `client.capabilities` answered `canonical_correction_surface`, because an older
+owner refuses the key. Without it the text counts as not proven typed
+(`cron.owner_skips_cards`). Controls target the existing running agent:
 steer uses the ordinary correction drain; redirect cancels an active model request
 and continues the same turn (or steers at a tool boundary). They never create a
 queued admission or silently fall back to a new turn. `queued` (steer) and

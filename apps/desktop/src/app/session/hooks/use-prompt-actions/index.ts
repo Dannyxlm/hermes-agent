@@ -1013,7 +1013,12 @@ export function usePromptActions({
   // completed work intact. During a tool it waits for the safe result boundary.
   // Returns false when the turn raced to completion so the composer can queue.
   const redirectPrompt = useCallback(
-    async (rawText: string, mode: 'interrupt' | 'steer' = 'interrupt', voiceAside?: VoiceAside): Promise<boolean> => {
+    async (
+      rawText: string,
+      mode: 'interrupt' | 'steer' = 'interrupt',
+      voiceAside?: VoiceAside,
+      typed = false
+    ): Promise<boolean> => {
       const text = sanitizeComposerInput(rawText).trim()
 
       // Ref, not the closure-captured prop — see cancelRun above. A redirect
@@ -1079,7 +1084,12 @@ export function usePromptActions({
         try {
           const result = await target.requestGateway<SessionRedirectResponse>(
             mode === 'steer' ? 'session.steer' : 'session.redirect',
-            { session_id: id, text, ...(voiceAside && { voice_aside: voiceAside }) }
+            {
+              session_id: id,
+              text,
+              ...(voiceAside && { voice_aside: voiceAside }),
+              ...(typed && { surface: 'desktop' })
+            }
           )
 
           // TUI-26: a bare stop phrase typed mid-turn into a LOCAL voice chat ended that chat on

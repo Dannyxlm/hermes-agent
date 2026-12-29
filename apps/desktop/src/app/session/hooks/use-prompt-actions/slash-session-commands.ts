@@ -429,7 +429,7 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
         const params = env.prepareSlashMessage
           ? await env.prepareSlashMessage(text, out.sessionId, out.storedSessionId, requestGateway)
           : { session_id: out.sessionId, text }
-        const result = await requestGateway<SessionRedirectResponse>('session.steer', params)
+        const result = await requestGateway<SessionRedirectResponse>('session.steer', { ...params, surface: 'desktop' })
 
         accepted = result?.status === 'queued'
       } catch (err) {

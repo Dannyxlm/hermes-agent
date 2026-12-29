@@ -163,6 +163,10 @@ class ClientCapabilitiesResult(Result):
     #: one card per question. An older owner refuses the unknown key, so a client declares it only when
     #: this is true. (The legacy sidecar always asks the batch at once and is never sent the key.)
     canonical_clarify_batch: bool = False
+    #: A canonical owner on this backend admits ``surface`` (typed text) on ``session.steer`` and
+    #: ``session.redirect``. An older owner refuses the whole correction, so a client sends the key only
+    #: when this is true. (The legacy sidecar is never sent it.)
+    canonical_correction_surface: bool = False
     #: Card contract version this backend offers to card-drawing clients now (0 = cards are off).
     cards: int = 0
     #: This connection keeps ``client.activity`` reports (false on one that keeps no presence, such as

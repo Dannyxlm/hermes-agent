@@ -394,6 +394,11 @@ export class JsonRpcGatewayClient {
     return this.channel.clarifyBatch
   }
 
+  /** The connected canonical owner admits `surface` on a steer or redirect (`client.capabilities`). */
+  protected get backendCorrectionSurface(): boolean {
+    return this.channel.correctionSurface
+  }
+
   /** The connected backend keeps `client.activity` reports (`client.capabilities`); send none otherwise. */
   get clientActivity(): boolean {
     return this.channel.clientActivity

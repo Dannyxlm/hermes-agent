@@ -413,7 +413,7 @@ async def _execute_claimed(authority, ref, row):
         event._claimed_owner = (ref.session_id, row['generation'])
     author = event.metadata.get('turn_author')
     author_token = admission_author.set(author if author is not None else row_turn_author(local_policy, row))
-    from gateway.session_operator import is_viewer_input, typed_by_owner
+    from gateway.session_operator import is_viewer_input, owner_typed_input
     from agent.prompt_suggestion import _interactive_admission_var, _owner_typed_var, _restricted_turn_var
     _payload = row['payload'] if isinstance(row.get('payload'), dict) else {}
     _display_kind = (_payload.get('display_v1') or {}).get('kind') or _payload.get('display_kind')
@@ -435,7 +435,7 @@ async def _execute_claimed(authority, ref, row):
     )
     ps_interactive_token = _interactive_admission_var.set(_is_interactive_viewer)
     owner_typed_token = _owner_typed_var.set(
-        _is_interactive_viewer and admission_author.get() is None and typed_by_owner(row))
+        _is_interactive_viewer and owner_typed_input(row, admission_author.get()))
     ps_restricted_token = _restricted_turn_var.set(_is_restricted_turn)
     viewer_token = viewer_turn.set(live if is_viewer_input(row) else None)
     live_token = admitted_live.set(live)

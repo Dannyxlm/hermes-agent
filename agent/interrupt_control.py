@@ -159,11 +159,13 @@ class SteerPart(NamedTuple):
     """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
     surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed.
     ``submission`` is the id the gateway acknowledged it with; the row it becomes carries it, so a client
-    can tell its own bubble from an equal message."""
+    can tell its own bubble from an equal message. ``owner_typed``: the gateway proved that the chat's
+    owner typed it (``session_operator``: ``owner_typed_input``, ``owner_typed_correction``); else unproven."""
     ticket: Any
     text: str
     voice: Optional[str] = None
     submission: Optional[str] = None
+    owner_typed: bool = False
 
 
 def _steer_parts(agent) -> list:
@@ -191,13 +193,23 @@ def last_drained_steer_parts(agent, steer_text: str) -> list:
 
 
 def begin_turn_steering(agent) -> None:
-    """Turn start: reset both marks. ``_turn_user_intervened``: a steer, redirect or any interrupt landed
+    """Turn start: reset the marks. ``_turn_user_intervened``: a steer, redirect or any interrupt landed
     mid-turn (the result reports whether the turn ran untouched). ``_turn_user_steered``: the user's own
     words joined this turn (a steer or redirect only); one buffered before the loop began (the gateway's
-    latched steers) joins it too, so it already counts."""
+    latched steers) joins it too, so it already counts. ``_turn_steers_owner_typed``: every one of those was
+    proven the owner's own typing; one unproven steer clears it for the rest of the turn."""
     agent._turn_user_intervened = False
     with _ic_lock(agent, "_pending_steer_lock"):
+        agent._turn_steers_owner_typed = all(part.owner_typed is True for part in _steer_parts(agent))
         agent._turn_user_steered = bool(getattr(agent, "_pending_steer", None))
+
+
+def _note_turn_steered(agent, owner_typed: bool) -> None:
+    """Words joined the turn. Only ever clears the owner's mark (``begin_turn_steering`` alone sets it), and before
+    the steered one, so neither a concurrent steer nor a reader can take an unproven one for the owner's."""
+    if owner_typed is not True:
+        agent._turn_steers_owner_typed = False
+    agent._turn_user_steered = True
 
 
 def _redirect_text(parts: list[SteerPart]) -> Optional[str]:
@@ -665,23 +677,24 @@ class InterruptControlMixin:
         return TurnEndSettlement(leftover, user_stop)
 
     def steer(self, text: str, *, ticket=None, voice: Optional[str] = None,
-              submission: Optional[str] = None) -> bool:
+              submission: Optional[str] = None, owner_typed: bool = False) -> bool:
         """Queue user text for delivery as its own user row after the current tool batch finishes (no
         interrupt); multiple calls concatenate with newlines. Returns False for empty text. ``ticket``
         names the submission, so ``withdraw_steer`` can settle exactly it, whatever text others carry.
-        ``voice``: the surface heard it said aloud, in that mode (voice_turn_route.VOICE_ASIDE_MODES)."""
+        ``voice``: the surface heard it said aloud, in that mode (voice_turn_route.VOICE_ASIDE_MODES).
+        ``owner_typed``: see ``SteerPart``; only a caller holding that proof passes it."""
         if not text or not text.strip():
             return False
         cleaned = text.strip()
         with _ic_lock(self, "_pending_steer_lock"):
-            _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice, submission)])
-            self._turn_user_steered = True
+            _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice, submission, owner_typed)])
+            _note_turn_steered(self, owner_typed)
         # The turn no longer ran on its own (first-task-done detection reads this off the result).
         self._turn_user_intervened = True
         return True
 
     def redirect(self, text: str, *, ticket=None, voice: Optional[str] = None,
-                 submission: Optional[str] = None) -> bool:
+                 submission: Optional[str] = None, owner_typed: bool = False) -> bool:
         """Redirect the active turn without converting it into a new task: during a model request only that
         request is cancelled (completed messages kept, partial reasoning becomes assistant context, the
         correction is appended as a real user message, the loop retries); during tool execution it degrades
@@ -701,7 +714,8 @@ class InterruptControlMixin:
             try:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
-                    self._turn_user_intervened = self._turn_user_steered = True
+                    self._turn_user_intervened = True
+                    _note_turn_steered(self, owner_typed)
                     return True
             except Exception as exc:
                 from agent.transports.codex_app_server import CodexAppServerTransportError
@@ -711,7 +725,8 @@ class InterruptControlMixin:
                     # Request was dispatched to Codex and its acknowledgement timed out or the
                     # transport closed after write: delivery is ambiguous, so keep conservative
                     # evidence and never fall back to replay.
-                    self._turn_user_intervened = self._turn_user_steered = True
+                    self._turn_user_intervened = True
+                    _note_turn_steered(self, owner_typed)
                     logger.debug("Codex app-server turn/steer outcome ambiguous; keeping ticket unconfirmed", exc_info=True)
                     return True
                 logger.debug("Codex app-server turn/steer failed", exc_info=True)
@@ -725,7 +740,8 @@ class InterruptControlMixin:
         # `sleep` poller, a build), so ask the tool workers to YIELD: terminal hands the live
         # process to the background registry and returns; tools that don't yield are unaffected.
         if getattr(self, "_executing_tools", False):
-            accepted = self.steer(cleaned, voice=voice, submission=submission, **({"ticket": ticket} if ticket is not None else {}))
+            accepted = self.steer(cleaned, voice=voice, submission=submission, owner_typed=owner_typed,
+                                  **({"ticket": ticket} if ticket is not None else {}))
             if accepted:
                 tracker = getattr(self, "_tool_worker_threads", None)
                 tracker_lock = getattr(self, "_tool_worker_threads_lock", None)
@@ -746,14 +762,15 @@ class InterruptControlMixin:
             # Until the next iteration takes this correction, Stop may still erase the draft.
             # Leave its admission withdrawable even if the redirect is cleared without a drain.
             earlier = vars(self).get("_pending_redirect_parts") or ([SteerPart(None, existing)] if existing else [])
-            self._pending_redirect_parts = [*earlier, SteerPart(ticket, cleaned, voice, submission)]
+            self._pending_redirect_parts = [*earlier, SteerPart(ticket, cleaned, voice, submission, owner_typed)]
             self._pending_redirect = _redirect_text(self._pending_redirect_parts)
             if ticket is not None:
                 with _ic_lock(self, "_pending_steer_lock"):
                     _steer_fates(self)[ticket] = False
             self._interrupt_requested = True
             self._interrupt_message = None
-            self._turn_user_intervened = self._turn_user_steered = True
+            self._turn_user_intervened = True
+            _note_turn_steered(self, owner_typed)
 
         # Interrupt only the model request — no fan-out to tool workers / child agents as interrupt() does.
         _execution_thread_id = getattr(self, "_execution_thread_id", None)
