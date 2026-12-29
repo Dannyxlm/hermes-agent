@@ -103,6 +103,26 @@ def clear_seed_marker(store: Path, dir_hash: str) -> None:
         logger.debug("Could not clear checkpoint seed marker for %s: %s", dir_hash, exc)
 
 
+def discard_seed_indexes(store: Path) -> None:
+    """Drop the index of every unfinished seed, so its next attempt stages from the start.
+
+    No ref reaches what such an index has staged: a prune deletes those objects, while ``git add``
+    trusts the entries' stat data and never writes them again.
+    """
+    for marker in (store / SEEDS_DIRNAME).glob("*.json"):
+        (store / "indexes" / marker.stem).unlink(missing_ok=True)
+
+
+def discard_damaged_seed_index(run_git_result: Callable, store: Path, working_dir: str, index_file: Path) -> bool:
+    """Drop an unfinished seed's index that names objects the store no longer has; whether it did."""
+    result = run_git_result(["write-tree"], store, working_dir, index_file=index_file, allowed_returncodes={128})
+    if "invalid object " not in result.stderr:
+        return False
+    logger.warning("Checkpoint seed of %s restarts: its staged files are gone from the store", working_dir)
+    index_file.unlink(missing_ok=True)
+    return True
+
+
 def load_checkpoint_config() -> dict:
     """Return the active profile's ``checkpoints:`` config section, or ``{}``."""
     try:
@@ -626,6 +646,7 @@ class Pruner:
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise PruneError("checkpoint repack budget exhausted; retry at the next prune")
+        discard_seed_indexes(self.store)
         self._git(["gc", "--prune=now", "--quiet"], timeout=remaining)
         # Bare stores must remain usable when gc packs all refs.
         for name in ("refs/heads", "branches"):

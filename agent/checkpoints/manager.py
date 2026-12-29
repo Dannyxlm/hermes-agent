@@ -72,6 +72,7 @@ from agent.checkpoints.pruning import (
     commit_tree,
     configured_int,
     dir_size_bytes as _dir_size_bytes,
+    discard_damaged_seed_index,
     format_checkpoint_list,
     hash_file as _hash_file,
     ledger_path as _ledger_path,
@@ -1880,7 +1881,8 @@ class CheckpointManager:
     ) -> tuple[bool, bool, str]:
         """Prepare ``index_file`` before staging. Returns ``(ok, seeding, err)``."""
         seeding = seed_in_progress(store, dir_hash)
-        if not index_file.exists():
+        if not index_file.exists() or (
+                seeding and discard_damaged_seed_index(_run_git_result, store, working_dir, index_file)):
             index_file.parent.mkdir(parents=True, exist_ok=True)
             return True, seeding, ""
         if seeding:
@@ -2117,26 +2119,6 @@ class CheckpointManager:
             return []
         root = str(_normalize_path(working_dir))
         return [rel for rel in paths if _size_exceeds(os.path.join(root, rel), cap)]
-
-    @staticmethod
-    def _seed_index(store: Path, working_dir: str, index_file: Path, ref_commit: Optional[str]) -> bool:
-        """Seed the per-project index from the last checkpoint so the diff/commit machinery
-        sees only changes since then; on first call start from an empty index so ``git add -A``
-        produces a clean tree. Returns whether the index now holds exactly ``ref_commit``'s tree."""
-        if not index_file.exists():
-            index_file.parent.mkdir(parents=True, exist_ok=True)
-            return False
-        if ref_commit is None:
-            _unlink_quiet(index_file)
-            return False
-        # Reset index to current ref tip to avoid accumulating stale paths.
-        ok, _, _ = _run_git(
-            ["read-tree", ref_commit],
-            store, working_dir,
-            index_file=index_file,
-            allowed_returncodes={128},
-        )
-        return ok
 
     def _exceeds_size_cap(self, path: Path) -> bool:
         """Whether *path* is larger than ``max_file_size_mb``.
