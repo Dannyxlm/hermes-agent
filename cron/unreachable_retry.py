@@ -10,7 +10,8 @@ The classes are deliberately narrow:
 * session-storage-busy: the turn failed closed on a locked session store before any
   tool call or tool result in the current turn (#138160);
 * owner-restarting: the gateway owner rejected admission while draining or restarting
-  (``hermes_cli.gateway_owner_restart.owner_restarting``) before any script or tool ran.
+  (``hermes_cli.gateway_owner_restart.owner_restarting``) before any tool ran; output of a
+  pre-run script that already ran is parked for the re-run (``cron/scheduler_pregate.py``).
 
 Either way, re-running cannot double a tool side effect — unlike a generic failure
 retry (see PR #16512), which has to answer for one-shot dispatch accounting and mid-run
@@ -173,9 +174,10 @@ def flag_transient_retry_failure(
       and keeps the pending slot, so a re-run would move the slot and run the base prompt
       instead.
 
-    When ``pre_script=True`` (gateway admission refused before ``_prepare_job_prompt`` ever
-    executed), ``owner_restarting`` is safe even for ``script``/``monitor_*`` jobs because
-    neither trigger nor monitor hash was touched."""
+    When ``pre_script=True`` (gateway admission refused before the owner ran anything),
+    ``owner_restarting`` is safe even for ``script``/``monitor_*`` jobs: no monitor hash was
+    committed, and script output the firer already collected is parked for the re-run
+    (``scheduler_pregate.park_unadmitted``)."""
     if extra_prompt or job.get("manual_run_prompt") or extra_fire.is_extra(job):
         return None
     if pre_script and is_owner_restarting_failure(exc, agent):
