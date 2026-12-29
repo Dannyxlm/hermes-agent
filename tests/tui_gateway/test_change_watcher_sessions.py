@@ -165,9 +165,13 @@ def test_current_store_notifies_on_committed_list_changes_without_scanning_histo
             writer.commit()
             renamed = server._sessions_sig()
             assert renamed != added
+            writer.execute("UPDATE sessions SET project_id = 'p_1' WHERE id = 'session-1'")
+            writer.commit()
+            moved = server._sessions_sig()
+            assert moved != renamed, 'a move to another project was not noticed'
             writer.execute("DELETE FROM sessions WHERE id = 'session-1'")
             writer.commit()
-            assert server._sessions_sig() != renamed
+            assert server._sessions_sig() != moved
     assert not digests, 'watcher scanned the full session projection on a current schema'
 
 
