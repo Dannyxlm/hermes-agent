@@ -722,6 +722,8 @@ MCP servers can notify Hermes when their available tools change at runtime by se
 
 This is useful for MCP servers whose capabilities change dynamically (e.g. a server that adds tools when a new database schema is loaded, or removes tools when a service goes offline).
 
+Some servers send no notification and instead refuse the next call with "Tool definitions have changed since your session started". Hermes then reconnects and re-reads the tool list once. It retries the call once if the tool is declared read-only; otherwise it returns an error saying the call was not repeated. The refusal does not count towards pausing the server, unless the server keeps refusing right after the refresh.
+
 The refresh is lock-protected so rapid-fire notifications from the same server don't cause overlapping refreshes. Prompt and resource change notifications (`prompts/list_changed`, `resources/list_changed`) are received but not yet acted on.
 
 ### Reloading
