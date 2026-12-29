@@ -989,23 +989,22 @@ class AuthorityConnection:
         row = store.sessions.get(ref.session_id)
         if not row:
             return ref, None, None
+        if row.chat_id == ref.session_id:
+            # The owner id, whatever label its row carries (``local``, ``bot_room``, ``cron``), needs no alias
+            # resolution: its tip may be a compression the receipt has yet to adopt (#140060), which only the
+            # receipt's own check tells apart from a stray row. Publish on the loop after the generation check.
+            from gateway.session_local_recovery import prepare_local_session
+            marks = store.bindings.binding_marks(ref.session_id, lineage_of=ref.session_id)
+            if (marks.policy or marks.legacy) and marks.lineage_owner == ref.session_id:
+                return ref, None, prepare_local_session(self.authority, ref.session_id, catch_up=False)
         # A hosted-room member (``bot_room``) or a cron job runs on a local session whose row carries
         # that label instead of ``local`` (#148581), so the row's local owner ``chat_id`` decides.
-        local_session = (str(row.chat_id or '').startswith('local-')
-                         and ref.session_id != row.chat_id)  # the owner id keeps its own catch-up
+        local_session = str(row.chat_id or '').startswith('local-') and ref.session_id != row.chat_id
         if (row.source in LEGACY_LOCAL_SOURCES | {Platform.LOCAL.value}
                 or local_session
                 or adopts_client_history(self.authority, self.actor, row)):
             # Compression and reset segments keep the receipt on the logical owner.
-            tip = store.lineage.tip(ref.session_id)
-            if row.source == Platform.LOCAL.value and row.chat_id == tip == ref.session_id:
-                # A canonical owner needs no migration or alias resolution. Validate
-                # the receipt here, then publish on the loop after the generation check.
-                from gateway.session_local_recovery import prepare_local_session
-                marks = store.bindings.binding_marks(tip, lineage_of=tip)
-                if (marks.policy or marks.legacy) and marks.lineage_owner == tip:
-                    return ref, None, prepare_local_session(self.authority, tip, catch_up=False)
-            return ref, tip, None
+            return ref, store.lineage.tip(ref.session_id), None
         return messaging_owner_ref(self.authority, ref), None, None
 
     def _local_owner(self, tip):
@@ -1042,9 +1041,35 @@ class AuthorityConnection:
                 break
         raise AuthorityRefusal('stale_generation')
 
-    async def _resume_tip(self, tip):
+    async def _after_catch_up(self, owner, read):
+        """``await read()``, read again once the compression catch-up it found due on *owner* is committed.
+        The commit writes *owner*'s receipt, so a caller who may not read the session is refused first."""
         from gateway.session_local_adoption import adopt_before_restore
-        from gateway.session_local_recovery import _CatchUpPending, prepare_local_session, publish_local_session
+        from gateway.session_local_recovery import _CatchUpPending
+        try:
+            return await read()
+        except _CatchUpPending:
+            await self._authorize_catch_up(owner)
+            if getattr(self.authority, 'retiring', False):
+                raise
+            await adopt_before_restore(self.authority, owner.session_id)
+            return await read()
+
+    async def _authorize_catch_up(self, owner):
+        """``authorize`` for ``session:read``. It would restore an unmounted session, which itself starts the
+        catch-up, so that one is judged by the principal its stored receipt names."""
+        from gateway.owner_identity import same_owner
+        authority, actor = self.authority, self.actor
+        if (owner.session_id in authority.sessions or 'session:read' not in actor.capabilities
+                or not actor.profile_id == owner.profile_id == authority.profile_id):
+            authority.authorize(actor, owner, 'session:read')
+            return
+        receipt = await self._resume_read(owner, authority_persistence(authority).bindings.receipt, owner.session_id)
+        if not same_owner(receipt.principal_id, actor.subject) and 'session:operator' not in actor.capabilities:
+            raise AuthorityRefusal('permission_denied')
+
+    async def _resume_tip(self, tip):
+        from gateway.session_local_recovery import prepare_local_session, publish_local_session
         authority = self.authority
         ref = SessionRef(authority.profile_id, tip)
         owner = await self._resume_read(ref, self._local_owner, tip)
@@ -1052,12 +1077,9 @@ class AuthorityConnection:
             return await self._resume_legacy(ref)
         if owner.session_id in authority.sessions or 'session:read' not in self.actor.capabilities:
             authority.authorize(self.actor, owner, 'session:read')
-        prepare = partial(self._resume_read, owner, prepare_local_session, authority, owner.session_id, catch_up=False)
-        try:
-            prepared = await prepare()
-        except _CatchUpPending:  # found by title, so ``dispatch`` could not commit its catch-up by id
-            await adopt_before_restore(authority, owner.session_id)
-            prepared = await prepare()
+        # Found by title, so ``dispatch`` could not commit its catch-up by id.
+        prepared = await self._after_catch_up(owner, partial(
+            self._resume_read, owner, prepare_local_session, authority, owner.session_id, catch_up=False))
         return publish_local_session(authority, owner.session_id, prepared)
 
     async def _resume_legacy(self, ref):
@@ -1090,7 +1112,9 @@ class AuthorityConnection:
         stamp = resume_stamp(authority, ref)
         await refresh_settled(authority, ref.session_id)
         check_resume(authority, ref, stamp)
-        target, local_tip, prepared = await self._resume_read(ref, self._resume_target, ref)
+        # ``dispatch`` commits a catch-up only for a session that is not mounted; a mounted one's is due here.
+        target, local_tip, prepared = await self._after_catch_up(
+            ref, partial(self._resume_read, ref, self._resume_target, ref))
         if prepared is not None:
             from gateway.session_local_recovery import publish_local_session
             if (ref.session_id in authority.sessions or ref.profile_id != authority.profile_id
