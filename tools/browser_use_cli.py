@@ -983,6 +983,10 @@ def expire_idle_daemon(daemon: tuple[str, ...], idle_s: float) -> bool:
     seen through the daemon's leases and shared activity stamp (``browser_harness_lease``), whose window no
     new call can enter until the stop is done."""
     pid_file = harness_pid_file(daemon_env(_base_subprocess_env(), daemon))  # the env --reload stops it with
+    if _lane_files(pid_file.parent, daemon[-1])[0].exists():
+        # An idle-lane daemon (``browser.exec_idle_minutes``) belongs to _reap_idle_lanes_once, which closes the
+        # tabs in its ledger through the live daemon. Stopping it here first would leave those tabs open forever.
+        return False
     with _daemon_lock(daemon):
         now = time.monotonic()
         with _driven_daemons_lock:

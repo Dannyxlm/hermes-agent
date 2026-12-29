@@ -822,6 +822,27 @@ class TestIdleLaneReaping:
         assert not (runtime / "bu-unstamped.hermes-lane").exists()
         assert bu_cli._reap_idle_lanes_once(now=now + 10 ** 6) == ["fresh"]
 
+    def test_idle_expiry_leaves_a_stamped_lane_to_the_reaper_that_closes_its_tabs(self, tmp_path, monkeypatch):
+        """The janitor's short inactivity timeout must not stop a lane's daemon before the lane reaper: the
+        reaper drops the ledger of a daemon that is already gone, and its tabs then stay open for good."""
+        runtime, stopped = self._lanes(tmp_path, monkeypatch)
+        pid_file, stamp = runtime / "bu-shop.pid", runtime / "bu-shop.hermes-lane"
+        pid_file.write_text("1")
+        stamp.touch()
+        activity = runtime / "bu-shop.pid.activity"  # the shared stamp that proves no process used it lately
+        activity.touch()
+        os.utime(activity, (time.time() - 600,) * 2)
+        (runtime / "bu-shop.hermes-tabs").write_text("AAA\nBBB\n")
+        daemon = (str(runtime), "shop")
+        monkeypatch.setattr(bu_cli, "harness_pid_file", lambda env: pid_file)
+        monkeypatch.setattr(bu_cli, "_driven_daemons", {daemon: bu_cli.hermes_home_key()})
+        monkeypatch.setattr(bu_cli, "_daemon_last_use", {daemon: time.monotonic() - 600})
+        monkeypatch.setattr(bu_cli, "_reload_daemons", lambda ds: pid_file.unlink() or True)
+
+        assert bu_cli.expire_idle_daemon(daemon, 120.0) is False
+        assert bu_cli._reap_idle_lanes_once(now=time.time() + 4000) == ["shop"]
+        assert [(n, t) for n, t, _ in stopped] == [("shop", ["AAA", "BBB"])]
+
     def test_reap_skips_lane_with_call_in_flight(self, tmp_path, monkeypatch):
         runtime, stopped = self._lanes(tmp_path, monkeypatch)
         now = time.time()
