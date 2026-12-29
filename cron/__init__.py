@@ -31,8 +31,8 @@ from cron.scheduler import tick
 # was written and before it was recorded or delivered. Load that tail with the package so it stays
 # on the generation this process booted on (tests/cron/test_completion_tail_imports.py).
 from cron import (
-    delivery_outcome, delivery_queue, incidents, lifecycle_guard, notepad, occurrences, quota_hold,
-    scheduler_authority, scheduler_failure_copy, scheduler_worker_failure, unreachable_retry,
+    delivery_outcome, delivery_queue, incidents, lifecycle_guard, notepad, occurrences, prerun_outcome,
+    quota_hold, scheduler_authority, scheduler_failure_copy, scheduler_worker_failure, unreachable_retry,
 )
 from gateway import media_policy, media_repair, response_filters
 from gateway.outbound import send  # explicit `deliver: <platform>:<chat>` targets resolve and send here
