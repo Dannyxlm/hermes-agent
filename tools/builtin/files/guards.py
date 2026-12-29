@@ -445,8 +445,13 @@ def _check_protected_instruction_write(
 
 def _check_write_denied(filepath: str, task_id: str = "default") -> str | None:
     """The hard write denial (credential stores, safe root) for the path as the TASK resolves it: a
-    gateway-hosted turn runs in a process whose cwd is not the session workspace."""
-    return get_write_denied_error(_resolved_or_raw(filepath, task_id))
+    gateway-hosted turn runs in a process whose cwd is not the session workspace. On another backend
+    the host spelling cannot answer the safe-root allowlist (a host path under a Docker mount becomes
+    the container path), so the writer, which has the backend's spelling, decides that one. A relative
+    path stays judged here: the writer would resolve it against this process's cwd, not the backend's."""
+    text = filepath.strip()  # the backend may leave ``~other/x`` unexpanded, which makes it relative too
+    judge_root = _writes_host_filesystem(task_id) or not (text == "~" or text.startswith(("/", "~/")))
+    return get_write_denied_error(_resolved_or_raw(filepath, task_id), safe_root=judge_root)
 
 
 # Approval key -> (prompt noun, why it is gated). One key per class so an approve-always for one
