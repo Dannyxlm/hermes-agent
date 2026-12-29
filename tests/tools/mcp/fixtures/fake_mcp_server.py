@@ -23,6 +23,11 @@ TINY_PNG_B64 = base64.b64encode(
 ).decode("ascii")
 
 
+STALE_TOOLS_MESSAGE = (
+    "Tool definitions have changed since your session started. Please ask the user to restart the MCP client "
+    "or refresh the MCP connector in Settings to get the updated tools.")
+
+
 def stdio_server_config(
     *,
     env: dict[str, str] | None = None,
@@ -162,6 +167,9 @@ class HttpFaultConfig:
     fail_next_tool_call_with_404: bool = False
     fail_next_tool_call_with_status: int | None = None
     fail_all_tool_calls_with_401: bool = False
+    # Refuse tools/call the way a server with a changed tool list does: "until_relisted" or "always".
+    stale_tools: str | None = None
+    stale_tools_as_rpc_error: bool = False
     reject_modern_protocol: bool = False
     redirect_to_url: str | None = None
     serve_html_landing: bool = False
@@ -293,8 +301,18 @@ class _FaultASGIWrapper:
             await self._send_json(send, 200, {"jsonrpc": "2.0", "id": req_id, "result": {}})
             return True
 
+        if rpc_method == "tools/list" and self._state.stale_tools == "until_relisted":
+            self._state.stale_tools = None
         if rpc_method != "tools/call":
             return False
+        if self._state.stale_tools is not None:
+            message = STALE_TOOLS_MESSAGE
+            body: dict[str, Any] = {"result": {
+                "resultType": "complete", "content": [{"type": "text", "text": message}], "isError": True}}
+            if self._state.stale_tools_as_rpc_error:
+                body = {"error": {"code": -32000, "message": message}}
+            await self._send_json(send, 200, {"jsonrpc": "2.0", "id": json.loads(raw_body)["id"], **body})
+            return True
 
         if self._state.fail_all_tool_calls_with_401:
             www_auth = 'Bearer error="invalid_token"'

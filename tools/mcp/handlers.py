@@ -95,6 +95,34 @@ _SESSION_OUTCOME_UNCERTAIN_MSG = (
     "avoid a duplicate side effect. The connection has {state}. Verify whether the operation took effect (e.g. "
     "with a read-only tool) before re-invoking it.")
 
+_STALE_TOOLS_MSG = (
+    "MCP server '{s}' refused this call because its tool definitions changed after this session connected, and "
+    "returned no result. Hermes did NOT run it again. {state} The refusal suggests nothing was run, but Hermes "
+    "cannot confirm that: if the call could change something, check the current state first. Then call the tool "
+    "at most once more, using its current definition.")
+_STALE_TOOLS_STATE = {
+    True: "The connection and its tool list have been refreshed.",
+    False: "The connection or its tool list could not be refreshed yet; wait a few seconds.",
+}
+_STALE_TOOLS_AGAIN_MSG = (
+    "MCP server '{s}' still says its tool definitions changed right after Hermes reconnected and re-read its tool "
+    "list. Do NOT retry this tool; ask the user to check the MCP server.")
+# How a server refuses a call from a session that predates its current tool list. Matched at the start of the
+# whole error, so an ordinary error that quotes the sentence stays the tool's own answer.
+_STALE_TOOLS_PREFIX = "tool definitions have changed since your session started"
+
+
+class _ToolDefinitionsChanged(RuntimeError):
+    """The server refused a ``tools/call`` made on *session* because its tool list has changed since."""
+
+    def __init__(self, message: str, session: Any):
+        super().__init__(message)
+        self.session = session
+
+
+def _is_stale_tools_text(text: str) -> bool:
+    return text.strip().lower().startswith(_STALE_TOOLS_PREFIX)
+
 
 def _meta_exclude_keys(config) -> frozenset[str]:
     """Exact ``_meta`` key names one server's ``meta_exclude`` config keeps out of tool results.
@@ -326,6 +354,55 @@ def _handle_session_expired_and_retry(server_name: str, exc: BaseException, retr
                        "falling through to error response.", server_name)
         return None
     return _retry_once(server_name, retry_call, op_description, "session reconnect")
+
+
+def _refresh_changed_tools(server_name: str, srv: Any, stale_session: Any, op_description: str) -> bool:
+    """Reconnect (unless another call already replaced *stale_session*) and register the server's current tool
+    list. A reconnect alone re-lists but keeps the registered schemas."""
+    replaced = srv.session is not None and srv.session is not stale_session
+    if not replaced and not _loop._signal_reconnect_and_wait(
+            server_name, srv, op_description=f"{op_description} (tool definitions changed)", timeout=15,
+            stop_on_failure=True):
+        return False
+    try:
+        _loop._run_on_mcp_loop(srv._refresh_tools, timeout=15)
+    except Exception:
+        logger.warning("MCP server '%s': tool list refresh after changed definitions failed", server_name, exc_info=True)
+        return False
+    srv._tools_refreshed_session = srv.session
+    return True
+
+
+def _handle_tools_changed_and_retry(server_name: str, exc: BaseException, retry_call, op_description: str, *,
+                                    was_read_only: bool, is_read_only: Callable[[], bool]):
+    """Refresh a session whose tool definitions went stale; None when *exc* is not that refusal.
+
+    The server answered, so the refusal is no breaker strike. Its text does not prove that nothing ran, so only
+    a tool declared read-only both before the call and in the refreshed list is retried, once. A refusal on the
+    session that refresh produced, before anything succeeded on it, is a real failure: it strikes and does not
+    refresh again, so a server stuck in this state is paused instead of reconnected on every call."""
+    if not isinstance(exc, _ToolDefinitionsChanged):
+        return None
+    srv = _lookup_reconnectable_server(server_name, require_loop=True)
+    still_refused = partial(_strike, server_name, _STALE_TOOLS_AGAIN_MSG.format(s=server_name), server=server_name)
+    if (exc.session is not None and exc.session is getattr(srv, "_tools_refreshed_session", None)
+            and not srv._session_proven):
+        return still_refused()
+    refreshed = srv is not None and _refresh_changed_tools(server_name, srv, exc.session, op_description)
+    if not (refreshed and was_read_only and is_read_only()):
+        return tool_error(_STALE_TOOLS_MSG.format(s=server_name, state=_STALE_TOOLS_STATE[refreshed]),
+                          tools_refreshed=refreshed, server=server_name)
+    try:
+        return _record_call_outcome(server_name, retry_call())
+    except _CallerBudgetTimeout:
+        raise
+    except InterruptedError:
+        return tool_error("MCP call interrupted: user sent a new message")
+    except _ToolDefinitionsChanged:
+        return still_refused()
+    except Exception as retry_exc:
+        logger.warning("MCP %s/%s retry after tool refresh failed", server_name, op_description, exc_info=True)
+        return _strike(server_name, _mcp_call_failed_message(retry_exc))
 
 
 def _handle_stdio_child_exited_and_retry(server_name: str, exc: Exception, retry_call, op_description: str):
@@ -630,6 +707,21 @@ def _error_result_text(result) -> str:
     return "".join(_error_result_blocks(result))
 
 
+async def _call_tool_checking_definitions(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
+    """The tool call, with a stale-tool-list refusal (error result or JSON-RPC error) raised as
+    :class:`_ToolDefinitionsChanged`."""
+    session = getattr(server, "session", None)
+    try:
+        result = await _call_tool_racing_stdio_death(server, server_name, tool_name, args, progress_callback)
+    except Exception as exc:
+        if _is_stale_tools_text(str(exc)):
+            raise _ToolDefinitionsChanged(str(exc), session) from exc
+        raise
+    if mcp_field(result, "is_error", "isError", False) and _is_stale_tools_text(text := _error_result_text(result)):
+        raise _ToolDefinitionsChanged(text, session)
+    return result
+
+
 def _render_typed_error(result, meta_exclude: frozenset[str] = frozenset()) -> str:
     """An ``isError`` result for ``ctx.call_mcp``, unprojected: ``error`` is the list of sanitized text
     blocks (the plugin envelope projects each one, so a prose prefix cannot hide a JSON diagnostics
@@ -875,7 +967,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 prev_reached = reached_server
                 reached_server = True
                 try:
-                    result = await _call_tool_racing_stdio_death(
+                    result = await _call_tool_checking_definitions(
                         server, server_name, tool_name, args, _on_progress if report is not None else None)
                 except Exception as exc:
                     if _never_reached_server(exc) or 401 in statuses.values():
@@ -900,10 +992,13 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
         )
         auth = partial(_handle_auth_error_and_retry,
                        swallowed_401=partial(_claim_tool_call_401, statuses))
+        tools_changed = partial(
+            _handle_tools_changed_and_retry, was_read_only=read_only,
+            is_read_only=lambda: classify_retry_safety(server_name, tool_name) is RetrySafety.SAFE_READ_ONLY)
         try:
             text = _dispatch(
                 server_name, server, op, _call, tool_timeout,
-                (_handle_stdio_child_exited_and_retry, auth, session_expired),
+                (tools_changed, _handle_stdio_child_exited_and_retry, auth, session_expired),
                 _on_failure, record_outcome=True, caller_timeout_neutral=skip_if_busy, rejections=rejections)
         finally:
             if not reached_server:  # neither a busy skip nor a refused attempt incurs a charge

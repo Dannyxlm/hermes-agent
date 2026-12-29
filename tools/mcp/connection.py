@@ -162,6 +162,8 @@ class MCPServerTask:
         self._inflight_tasks: set = set()
         self._teardown_reasons: dict = {}
         self._reconnecting: bool = False
+        # The session built because the server said its tool definitions had changed.
+        self._tools_refreshed_session: Any = None
         self._suspect_reason: Optional[str] = None
         self._teardown_race: bool = False
         self._permanent_grace_used: bool = False
