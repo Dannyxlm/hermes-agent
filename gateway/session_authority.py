@@ -1461,7 +1461,7 @@ class SessionAuthority:
         return (execution.get('execution_generation') == generation
                 and execution.get('admission_id') in self.pending_results)
 
-    def steer_agent(self, ref, generation, text, voice=None, *, client=None):
+    def steer_agent(self, ref, generation, text, voice=None, *, client=None, owner_typed=False):
         """The agent a steer for this running generation reaches; the caller holds the session's
         event_stream.lock after check_approval_generation. Before the turn adopts its agent the
         resident one is the previous turn's cached agent, which this turn may replace, so *text* is
@@ -1482,7 +1482,7 @@ class SessionAuthority:
         if agent is not None or text is None or not adopts_owner_agent(self, ref):
             return agent, False
         latched, texts = self.pending_steers.get(ref.session_id, (None, []))
-        steer = (text, voice, dict(client) if isinstance(client, dict) else client)  # ``voice``: voice_turn_route
+        steer = (text, voice, dict(client) if isinstance(client, dict) else client, owner_typed)  # voice_turn_route, session_operator
         self.pending_steers[ref.session_id] = (generation, [*texts, steer] if latched == generation else [steer])
         return None, True
 

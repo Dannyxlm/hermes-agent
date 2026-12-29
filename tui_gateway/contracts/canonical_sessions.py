@@ -432,6 +432,10 @@ class CanonicalCorrectionParams(CanonicalControlParams):
     # ``session.steer`` only (a redirect refuses them): staged media, the ``prompt.submit`` shape. The
     # owner captures the bytes and the running turn reads them as path notes (text may then be empty).
     attachments: list[CanonicalAttachment] | None = None
+    # The composer a person typed this text in. Sent for typed text only: without it (a hidden note, spoken
+    # words, automation, an older client) the owner takes the text as not proven typed. An older owner refuses
+    # the key: send it only where ``client.capabilities`` answers ``canonical_correction_surface``.
+    surface: Literal['desktop', 'tui', 'cli'] | None = None
 
 
 class CanonicalCorrectionAck(Result):

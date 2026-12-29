@@ -283,11 +283,13 @@ def person_input_joined(authority, ref, *, client=None):
 
 
 def deliver_latched_steers(authority, session_id, agent, steers):
-    """Deliver latched ``(text, voice, client)`` steers to *agent* under ``live.event_stream.lock``."""
+    """Deliver latched ``(text, voice, client, owner_typed)`` steers to *agent* under ``live.event_stream.lock``."""
+    from agent.interrupt_control import InterruptControlMixin
     from gateway.session_contract import SessionRef
     ref = SessionRef(authority.profile_id, session_id)
-    for text, voice, client in steers:
-        agent.steer(text, **({'voice': voice} if voice else {}))
+    takes_proof = isinstance(agent, InterruptControlMixin)
+    for text, voice, client, owner_typed in steers:
+        agent.steer(text, **({'voice': voice} if voice else {}), **({'owner_typed': True} if owner_typed and takes_proof else {}))
         person_input_joined(authority, ref, client=client)
 
 
@@ -335,7 +337,8 @@ async def steer_attachments(authority, attachments):
 async def correct(connection, ref, params, *, verb):
     interrupted_at = time.time()
     attachments = params.get('attachments')
-    if (set(params) - {'session_id', 'profile', 'text', 'execution_generation', 'voice_aside', 'attachments'}
+    if (set(params) - {'session_id', 'profile', 'text', 'execution_generation', 'voice_aside', 'attachments',
+                          'surface'}
             or not isinstance(params.get('text'), str)
             or (not params['text'].strip() and not attachments)
             or (attachments is not None and verb != 'steer')
@@ -348,6 +351,8 @@ async def correct(connection, ref, params, *, verb):
         raise AuthorityRefusal('invalid_params') from None
     spoken = {'voice': voice} if voice else {}
     authorize(connection, ref, params, 'session:control')
+    from gateway.session_operator import owner_typed_correction
+    proof = {'owner_typed': True} if owner_typed_correction(connection, ref, params) else {}
     # TUI-26: text typed during a running turn in Ink's interrupt/steer busy modes arrives here, not
     # at prompt.submit. A bare stop phrase in a LOCAL voice chat ends the chat and reaches no agent,
     # whatever generation is running.
@@ -377,7 +382,7 @@ async def correct(connection, ref, params, *, verb):
         client = getattr(connection, 'client', None) if verb == 'steer' else None
         agent, latched = authority.steer_agent(
             ref, generation, delivered_text if verb == 'steer' else None, voice,
-            **({'client': client} if client is not None else {}),
+            **({'client': client} if client is not None else {}), **proof,
         )
         if latched:
             notify_person_joined(authority, ref, connection)
@@ -400,7 +405,7 @@ async def correct(connection, ref, params, *, verb):
         redirect = getattr(agent, 'redirect', None) if yield_goal else None
         # The row this becomes carries the id, so the client knows its own bubble by it, never by the words.
         from agent.interrupt_control import InterruptControlMixin
-        named = {'submission': uuid.uuid4().hex} if isinstance(agent, InterruptControlMixin) else {}
+        named = {'submission': uuid.uuid4().hex, **proof} if isinstance(agent, InterruptControlMixin) else {}
         accepted = (callable(redirect) and redirect(delivered_text, **named)) or method(
             delivered_text, **spoken, **named)
         if accepted:

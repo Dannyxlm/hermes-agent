@@ -186,7 +186,7 @@ describe('useComposerSubmit external request routing', () => {
       h.onSteer.mockRejectedValue(new Error('correction unsupported'))
       act(() => h.hook.result.current.submitDraft())
       await waitFor(() => expect(getQueuedPrompts('stored-session').map(({ text }) => text)).toEqual(['keep guidance']))
-      expect(h.onSteer).toHaveBeenCalledWith('keep guidance', mode)
+      expect(h.onSteer).toHaveBeenCalledWith('keep guidance', mode, undefined, true)
       expect(h.onSubmit).not.toHaveBeenCalled()
       expect(h.queueCurrentDraft).not.toHaveBeenCalled()
       clearQueuedPrompts('stored-session')
@@ -204,7 +204,7 @@ describe('useComposerSubmit external request routing', () => {
 
       await act(async () => h.hook.rerender({ busyInputMode: mode }))
       await act(async () => h.hook.rerender({ busyInputMode: mode }))
-      expect(h.onSteer.mock.calls).toEqual(mode === 'queue' ? [] : [['after the drop', mode]])
+      expect(h.onSteer.mock.calls).toEqual(mode === 'queue' ? [] : [['after the drop', mode, undefined, true]])
       expect(h.queueCurrentDraft).toHaveBeenCalledTimes(mode === 'queue' ? 1 : 0)
       expect(h.onSubmit).not.toHaveBeenCalled()
     }
@@ -566,7 +566,7 @@ describe('useComposerSubmit busy-turn routing', () => {
           expect(ordinary.onSteer).not.toHaveBeenCalled()
           expect(ordinary.queueCurrentDraft).not.toHaveBeenCalled()
         } else {
-          await waitFor(() => expect(ordinary.onSteer).toHaveBeenCalledWith('change course', mode))
+          await waitFor(() => expect(ordinary.onSteer).toHaveBeenCalledWith('change course', mode, undefined, true))
           expect(ordinary.queueCurrentDraft).not.toHaveBeenCalled()
           expect(ordinary.onCancel).not.toHaveBeenCalled()
           expect(ordinary.onSubmit).not.toHaveBeenCalled()
@@ -575,7 +575,7 @@ describe('useComposerSubmit busy-turn routing', () => {
         ordinary.hook.unmount()
         const explicit = renderSubmitHook({ busy: true, busyInputMode: mode, scopeTarget, text: 'explicit guidance' })
         act(() => explicit.hook.result.current.steerDraft('steer'))
-        await waitFor(() => expect(explicit.onSteer).toHaveBeenCalledWith('explicit guidance', 'steer'))
+        await waitFor(() => expect(explicit.onSteer).toHaveBeenCalledWith('explicit guidance', 'steer', undefined, true))
         act(() => explicit.hook.result.current.queueDraft())
         expect(explicit.queueCurrentDraft).toHaveBeenCalledOnce()
         explicit.hook.unmount()
@@ -757,7 +757,7 @@ describe('useComposerSubmit busy-turn routing', () => {
     })
 
     await waitFor(() =>
-      expect(onSteer).toHaveBeenCalledWith('```terminal\nselected terminal lines\n```\n\nlook at', 'interrupt')
+      expect(onSteer).toHaveBeenCalledWith('```terminal\nselected terminal lines\n```\n\nlook at', 'interrupt', undefined, true)
     )
     expect(queueCurrentDraft).not.toHaveBeenCalled()
   })
@@ -1220,7 +1220,7 @@ describe('useComposerSubmit with a connection card parked on the session', () =>
       hook.result.current.submitDraft()
     })
 
-    await waitFor(() => expect(onSteer).toHaveBeenCalledWith('continue without connecting', 'interrupt'))
+    await waitFor(() => expect(onSteer).toHaveBeenCalledWith('continue without connecting', 'interrupt', undefined, true))
     await waitFor(() =>
       expect(gatewayRequest).toHaveBeenCalledWith(
         'connection.respond',
@@ -1342,7 +1342,7 @@ describe('useComposerSubmit with a blocking prompt parked on the session', () =>
       hook.result.current.submitDraft()
     })
 
-    await waitFor(() => expect(onSteer).toHaveBeenCalledWith('change course', 'interrupt'))
+    await waitFor(() => expect(onSteer).toHaveBeenCalledWith('change course', 'interrupt', undefined, true))
     expect(queueCurrentDraft).not.toHaveBeenCalled()
   })
 

@@ -80,8 +80,9 @@ export interface ChatBarProps {
   onPickFolders?: () => void
   onPickImages?: () => void
   onRemoveAttachment?: (id: string) => void
-  /** `voiceAside`: a voice chat heard the correction said aloud (lib/voice-aside.ts). */
-  onSteer?: (text: string, mode?: 'interrupt' | 'steer', voiceAside?: VoiceAside) => Promise<boolean> | boolean
+  /** `voiceAside`: a voice chat heard the correction said aloud (lib/voice-aside.ts).
+   *  `typed`: the person typed it in this composer; a plugin's or a button's text never says so. */
+  onSteer?: (text: string, mode?: 'interrupt' | 'steer', voiceAside?: VoiceAside, typed?: boolean) => Promise<boolean> | boolean
   /** Delivers words to the running turn mid-turn with no new user turn (gateway session.steer);
    *  `voiceAside` when a voice chat heard them said aloud (lib/voice-aside.ts). */
   onSteerHidden?: (text: string, voiceAside?: VoiceAside) => Promise<boolean> | boolean

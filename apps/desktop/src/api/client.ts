@@ -127,7 +127,10 @@ const LEGACY_STRIP: Record<string, string[]> = {
   'session.branch': ['through_message_id'],
   'prompt.submit': ['attachments'],
   // A Stop's queue hold and execution fence are canonical-only params; a legacy peer rejects them.
-  'session.interrupt': ['hold_queue', 'execution_generation']
+  'session.interrupt': ['hold_queue', 'execution_generation'],
+  // Also stripped for a canonical owner that did not advertise `canonical_correction_surface`.
+  'session.redirect': ['surface'],
+  'session.steer': ['surface']
 }
 
 function legacyParams(method: string, params: Record<string, unknown>): Record<string, unknown> {
@@ -936,6 +939,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
       params = { ...params, clarify_batch: true }
     }
 
+    params = this.correctionParams(method, params)
     let prepared = this.protocol.prepare(method, params)
     const wireMethod = this.protocol.wire(method, prepared)
     const home =
@@ -1141,6 +1145,14 @@ export class HermesGateway extends JsonRpcGatewayClient {
         console.warn(`[gateway] resent a Stop that failed before the reconnect (${target}): failed`, error)
         this.pendingStops.finishDelivery(stop, error)
       })
+  }
+
+  // `surface` tells the owner a person typed this correction. An older owner refuses the whole steer
+  // over the unknown key, so it goes only where advertised; without it the words are not proven typed.
+  private correctionParams(method: string, params: Record<string, unknown>): Record<string, unknown> {
+    const correction = method === 'session.steer' || method === 'session.redirect'
+
+    return correction && !this.backendCorrectionSurface ? legacyParams(method, params) : params
   }
 
   // Requests the canonical wire answers as other requests: a truncating submit (edit / regenerate /

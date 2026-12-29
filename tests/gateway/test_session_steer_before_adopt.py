@@ -63,6 +63,40 @@ async def test_steer_before_adoption_reaches_the_rebuilt_agent_not_the_stale_cac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('surfaces, may_submit, his', [
+    (['desktop'], True, True), ([None], True, False), (['desktop', None], True, False), (['desktop'], False, False)])
+async def test_a_latched_steer_keeps_what_was_proven_about_it(tmp_path, monkeypatch, surfaces, may_submit, his):
+    from dataclasses import replace
+
+    from agent.interrupt_control import begin_turn_steering
+    from gateway import session_finite
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    agent, claimed, steered = Agent(), asyncio.Event(), asyncio.Event()
+
+    async def execute(authority, ref, row):
+        claimed.set()
+        await asyncio.wait_for(steered.wait(), 5)
+        await asyncio.to_thread(_wire_turn_agent, authority, row['generation'], agent)
+        begin_turn_steering(agent)
+        return 'done'
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+    actor = ACTOR if may_submit else replace(ACTOR, capabilities=ACTOR.capabilities - {'session:submit'})
+    connection = SimpleNamespace(authority=authority, actor=actor, subscriptions={'s': 'attached'})
+    with db:
+        await _submit(authority, 'building')
+        await asyncio.wait_for(claimed.wait(), 5)
+        generation = authority._handle(REF).execution_generation
+        for surface in surfaces:
+            reply = await correct(connection, REF, {'session_id': 's', 'text': 'more', 'execution_generation': generation,
+                                                    **({'surface': surface} if surface else {})}, verb='steer')
+            assert reply['status'] == 'queued'
+        steered.set()
+        await asyncio.wait_for(authority.sessions['s'].task, 5)
+    assert (agent._turn_user_steered, agent._turn_steers_owner_typed) == (True, his)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('verb', ['steer', 'redirect'])
 async def test_accepted_correction_is_stored_under_the_id_it_was_acknowledged_with(tmp_path, monkeypatch, verb):
     """The Desktop drops its own bubble by this id. Two equal messages joined in one row keep both ids."""

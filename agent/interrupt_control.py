@@ -159,8 +159,8 @@ class SteerPart(NamedTuple):
     """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
     surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed.
     ``submission`` is the id the gateway acknowledged it with; the row it becomes carries it, so a client
-    can tell its own bubble from an equal message. ``owner_typed``: the gateway proved from the stored admission
-    that the chat's owner typed it (``session_operator.owner_typed_input``); anything else is unproven."""
+    can tell its own bubble from an equal message. ``owner_typed``: the gateway proved that the chat's
+    owner typed it (``session_operator``: ``owner_typed_input``, ``owner_typed_correction``); else unproven."""
     ticket: Any
     text: str
     voice: Optional[str] = None

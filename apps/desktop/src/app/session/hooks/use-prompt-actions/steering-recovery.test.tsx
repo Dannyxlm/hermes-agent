@@ -197,6 +197,20 @@ it.each(['redirectPrompt', 'injectHiddenPrompt'] as const)(
   }
 )
 
+it('marks only typed corrections with their surface', async () => {
+  seed()
+  vi.mocked(requestGatewayForAgent).mockResolvedValue({ status: 'queued' })
+  await act(async () => {
+    await handle.actions.redirectPrompt('typed', 'steer', undefined, true)
+    await handle.actions.redirectPrompt('typed', 'interrupt', undefined, true)
+    await handle.actions.redirectPrompt('a button')
+    await handle.actions.injectHiddenPrompt('a hidden note')
+  })
+  expect(vi.mocked(requestGatewayForAgent).mock.calls.map(call => [call[2], call[3]?.surface])).toEqual([
+    ['session.steer', 'desktop'], ['session.redirect', 'desktop'], ['session.redirect', undefined], ['session.steer', undefined]
+  ])
+})
+
 const steeringActions = [
   { action: 'redirectPrompt' as const, method: 'session.redirect', status: 'redirected' },
   { action: 'redirectPrompt' as const, method: 'session.redirect', status: 'queued' },

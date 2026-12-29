@@ -207,6 +207,7 @@ async def test_a_steer_left_over_when_the_turn_ends_does_not_run_as_the_owners(t
 
 
 TYPED, SPOKEN = ("typed", {}), ("typed", {"voice_turn": True})
+DIRECT = ("session.steer", {"surface": "desktop"})  # what a Desktop that marks typed text sends
 FOLLOW_UPS = {  # what joins the owner's running turn, in order -> whether it is still all the owner's typing
     "his own": ([TYPED], True), "two of his own": ([TYPED, TYPED], True), "from the TUI": ([("typed", {"clarify_batch": True})], True),
     "spoken": ([SPOKEN], False), "live voice": ([("typed", {"surface": "voice-live"})], False),
@@ -216,15 +217,23 @@ FOLLOW_UPS = {  # what joins the owner's running turn, in order -> whether it is
     "his own, then another person's": ([TYPED, ("operator", {})], False),
     "spoken, then his own": ([SPOKEN, TYPED], False),
     "no stored row, then his own": ([("session.steer", {}), TYPED], False),
+    **{f"typed in the {surface}, sent as {verb}": ([(verb, {"surface": surface})], True)
+       for verb in ("session.steer", "session.redirect") for surface in ("desktop", "tui", "cli")},
+    "typed, then a hidden note": ([DIRECT, ("session.steer", {})], False),
+    "a hidden note, then typed": ([("session.steer", {}), DIRECT], False),
+    "spoken, sent as a redirect": ([("session.redirect", {**DIRECT[1], "voice_aside": {"spoken": True, "mode": "live"}})], False),
+    "another person's direct steer": ([("operator session.steer", DIRECT[1])], False),
+    "a direct steer from a chat it is not attached to": ([("detached session.steer", DIRECT[1])], False),
 }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during", ["tools", "a model request"])
 @pytest.mark.parametrize("name", FOLLOW_UPS)
-async def test_a_follow_up_keeps_the_owners_turn_only_when_its_stored_row_proves_it(store, tmp_path, monkeypatch, name, during):
-    """Real admissions steered by the real gateway verbs into the real steer seam; then the job tool asks, or not."""
+async def test_a_follow_up_keeps_the_owners_turn_only_when_it_is_proven_his(store, tmp_path, monkeypatch, name, during):
+    """Real admissions and direct corrections sent through the real gateway verbs into the real steer seam; then the job tool asks, or not."""
     from gateway.session_contract import SessionActor, Submission
+    from gateway.session_controls import AuthorityConnection
     from hermes_cli.goals import GoalState
     from tests.gateway import test_prompt_queued_transfer as transfer
     follow_ups, his = FOLLOW_UPS[name]
@@ -243,19 +252,27 @@ async def test_a_follow_up_keeps_the_owners_turn_only_when_its_stored_row_proves
         await transfer._submit(authority, "running")
         await asyncio.wait_for(turn.claimed.wait(), 30)
         connection = transfer._connection(authority)
+        senders = {"": connection, "detached ": AuthorityConnection(authority, object(), {"user_id": "human"}),
+                   "operator ": AuthorityConnection(authority, object(), {"user_id": "other"}, operator=True)}
+        authority.sessions["s"].source.user_id = connection.actor.subject
+        owner = SessionActor(connection.actor.subject, "owned", transfer.ACTOR.capabilities, "cli")
+        senders["operator "].subscriptions["s"] = "attached"
         try:
             if during == "a model request":  # a running goal yields: the queued row redirects the request
                 request.set()
             for i, (how, extra) in enumerate(follow_ups):
                 authority.persistence.state_meta.set("goal:s", GoalState("build").to_json())
-                if how.startswith("session."):
+                if "session." in how:
+                    sender, verb = how.split("session.")
                     generation = authority._handle(transfer.REF).execution_generation
-                    reply = await transfer._call(connection, how, text="more", execution_generation=generation)
+                    sent = {"text": "more", "execution_generation": generation, **extra}
+                    reply = await transfer._call(senders[sender], f"session.{verb}", **sent)
                     assert reply["result"]["status"] in ("queued", "redirected"), reply
-                    claimed = await transfer._call(connection, how, text="more", execution_generation=generation, owner_typed=True)
-                    assert "error" in claimed  # a client cannot say it is the owner's
+                    for claim in ({"owner_typed": True}, {"surface": "voice-live"}, {"surface": ["desktop"]}):
+                        refused = await transfer._call(senders[sender], f"session.{verb}", **{**sent, **claim})
+                        assert "error" in refused, claim  # a client cannot say whose it is, only where it was typed
                     continue
-                actor = operator if how == "operator" else transfer.ACTOR
+                actor = operator if how == "operator" else owner
                 row = await authority.submit(actor, Submission(
                     request_id=f"f{i}", ref=transfer.REF, payload={"text": "more", **extra}, intent="queue"))
                 reply = await transfer._call(connection, "prompt.steer_queued", admission_id=row.admission_id)

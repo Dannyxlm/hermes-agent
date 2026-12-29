@@ -2825,6 +2825,7 @@ export interface ClientCapabilitiesResult {
   session_change_cursor?: number
   schedule_job_selection?: number
   canonical_clarify_batch?: boolean
+  canonical_correction_surface?: boolean
   cards?: number
   client_activity?: boolean
   client_activity_connection?: boolean
@@ -7865,6 +7866,7 @@ export interface CanonicalCorrectionParams {
   text: string
   voice_aside?: VoiceAside | null
   attachments?: CanonicalAttachment[] | null
+  surface?: 'desktop' | 'tui' | 'cli' | null
 }
 export interface CanonicalAttachment {
   path: string

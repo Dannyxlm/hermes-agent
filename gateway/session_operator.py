@@ -41,6 +41,31 @@ def owner_typed_input(row, author):
     return author is None and kind not in ('hidden', 'internal_notification') and typed_by_owner(row)
 
 
+def owner_typed_correction(connection, ref, params):
+    """Whether a direct ``session.steer`` / ``session.redirect`` is the chat owner's own typing. These verbs store no
+    admission, so the turn start's proof reads the payload ``prompt.submit`` would have committed for this connection.
+
+    Only a client that names the ``surface`` it was typed on says anything about the text: without one (an older
+    client, an editor, automation, a hidden note) nothing tells typed words from a machine's, so it stays unproven.
+    The sender is the authenticated actor, held to what ``prompt.submit`` asks: attached here and allowed to submit."""
+    from gateway.session_surface import admit_surface
+    from persistence.authority.vocabulary import REPLY_SURFACES
+    surface = params.get('surface')
+    if surface is not None and (not isinstance(surface, str) or surface not in REPLY_SURFACES):
+        raise AuthorityRefusal('invalid_params')
+    if surface is None or ref.session_id not in connection.subscriptions:
+        return False
+    try:
+        connection.authority.authorize(connection.actor, ref, 'session:submit')
+    except AuthorityRefusal:
+        return False
+    source = connection.authority.sessions[ref.session_id].source
+    if source is None or not same_owner(source.user_id, connection.actor.subject):
+        return False
+    payload = {'text': params['text'], **admit_surface({'surface': surface, 'voice_aside': params.get('voice_aside')})}
+    return owner_typed_input({'request_id': '', 'payload': payload}, None)
+
+
 def check_local_input(authority, ref, row, *, source=None):
     payload = row['payload']
     allowed = set(LOCAL_INPUT_FIELDS)

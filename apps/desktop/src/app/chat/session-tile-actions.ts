@@ -531,7 +531,12 @@ export function useSessionTileActions({
   )
 
   const steerPrompt = useCallback(
-    async (rawText: string, mode: 'interrupt' | 'steer' = 'interrupt', voiceAside?: VoiceAside): Promise<boolean> => {
+    async (
+      rawText: string,
+      mode: 'interrupt' | 'steer' = 'interrupt',
+      voiceAside?: VoiceAside,
+      typed = false
+    ): Promise<boolean> => {
       const text = rawText.trim()
       const sessionId = runtimeIdRef.current
 
@@ -580,7 +585,8 @@ export function useSessionTileActions({
             requestSessionGateway<SessionRedirectResponse>(mode === 'steer' ? 'session.steer' : 'session.redirect', {
               session_id: liveId,
               text,
-              ...(voiceAside && { voice_aside: voiceAside })
+              ...(voiceAside && { voice_aside: voiceAside }),
+              ...(typed && { surface: 'desktop' })
             }),
           {
             requestGateway: requestSessionGateway,

@@ -576,7 +576,7 @@ describe('/steer', () => {
     await handle.submitText('/s check the tests too')
 
     expect(callsOf(requestGateway, 'session.steer')).toEqual([
-      { session_id: RUNTIME_SESSION_ID, text: 'check the tests too' }
+      { session_id: RUNTIME_SESSION_ID, text: 'check the tests too', surface: 'desktop' }
     ])
     expect(callsOf(requestGateway, 'slash.exec')).toEqual([])
     expect(queuedTexts()).toEqual([])

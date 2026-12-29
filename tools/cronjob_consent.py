@@ -397,7 +397,7 @@ def turn_user_steered() -> bool:
 
 
 def turn_steers_owner_typed() -> bool:
-    """Whether everything that joined this turn was proven, from its stored admission, to be the owner's own typing."""
+    """Whether everything that joined this turn was proven by the gateway to be the owner's own typing."""
     return getattr(get_active_subagent_parent(), "_turn_steers_owner_typed", False) is True
 
 
