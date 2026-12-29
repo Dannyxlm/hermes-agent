@@ -27,6 +27,7 @@ import psutil
 import tools.browser_use_cli as bu_cli
 from browser import session as bs
 from browser import session_cloud as bs_cloud
+from tools.browser_use_cli_lanes import prepare_lane_call
 
 
 @pytest.fixture(autouse=True)
@@ -821,6 +822,34 @@ class TestIdleLaneReaping:
         # an unstamped daemon belongs to a caller that doesn't report activity: never adopted or stopped
         assert not (runtime / "bu-unstamped.hermes-lane").exists()
         assert bu_cli._reap_idle_lanes_once(now=now + 10 ** 6) == ["fresh"]
+
+    @pytest.mark.parametrize("private", [False, True])
+    def test_idle_expiry_leaves_only_a_shared_browser_lane_to_the_reaper(self, private, tmp_path, monkeypatch):
+        """The janitor's short inactivity timeout must not stop a shared browser's lane before the lane reaper:
+        the reaper drops the ledger of a daemon that is already gone, and its tabs then stay open for good. A
+        private browser ends with its daemon (a cloud one stops billing), so it still goes on the short timeout."""
+        monkeypatch.setattr(bu_cli, "_read_browser_cfg", lambda: {"exec_idle_minutes": 60})
+        monkeypatch.setattr(bu_cli, "_ensure_lane_reaper", lambda: None)
+        monkeypatch.setattr(bu_cli, "_shared_lanes", set())
+        runtime, stopped = self._lanes(tmp_path, monkeypatch)
+        env = {"BU_NAME": "shop", "BH_RUNTIME_DIR": str(runtime), "BH_RUNTIME_DIR_SHARED": "1",
+               bu_cli._PRIVATE_BROWSER_SENTINEL if private else bu_cli._SHARED_BROWSER_SENTINEL: "1"}
+        prepare_lane_call(env, "", "shop", None, False)
+        lanes = tmp_path / "rt-l"
+        daemon, pid_file = bu_cli.daemon_identity(env), lanes / "bu-shop.pid"
+        pid_file.write_text("1")
+        activity = lanes / "bu-shop.pid.activity"  # the shared stamp that proves no process used it lately
+        activity.touch()
+        os.utime(activity, (time.time() - 600,) * 2)
+        (lanes / "bu-shop.hermes-tabs").write_text("AAA\nBBB\n")
+        monkeypatch.setattr(bu_cli, "_driven_daemons", {daemon: bu_cli.hermes_home_key()})
+        monkeypatch.setattr(bu_cli, "_daemon_last_use", {daemon: time.monotonic() - 600})
+        monkeypatch.setattr(bu_cli, "_reload_daemons", lambda ds: pid_file.unlink() or True)
+
+        assert bu_cli.expire_idle_daemon(daemon, 120.0) is private
+        assert bu_cli._reap_idle_lanes_once(now=time.time() + 4000) == ([] if private else ["shop"])
+        assert [(n, t) for n, t, _ in stopped] == ([] if private else [("shop", ["AAA", "BBB"])])
+        assert bu_cli._shared_lanes == set()
 
     def test_reap_skips_lane_with_call_in_flight(self, tmp_path, monkeypatch):
         runtime, stopped = self._lanes(tmp_path, monkeypatch)

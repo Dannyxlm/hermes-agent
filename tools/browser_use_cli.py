@@ -983,6 +983,12 @@ def expire_idle_daemon(daemon: tuple[str, ...], idle_s: float) -> bool:
     seen through the daemon's leases and shared activity stamp (``browser_harness_lease``), whose window no
     new call can enter until the stop is done."""
     pid_file = harness_pid_file(daemon_env(_base_subprocess_env(), daemon))  # the env --reload stops it with
+    if ((str(pid_file.parent), daemon[-1]) in _shared_lanes
+            and _lane_files(pid_file.parent, daemon[-1])[0].exists()):
+        # A lane on a shared browser belongs to _reap_idle_lanes_once, which closes the tabs in its ledger
+        # through the live daemon. Stopping it here first would leave those tabs open forever. A private
+        # browser ends with its daemon (a cloud one stops billing), so that is still stopped here.
+        return False
     with _daemon_lock(daemon):
         now = time.monotonic()
         with _driven_daemons_lock:
@@ -1173,6 +1179,7 @@ class _LaneDir(NamedTuple):
 # Harness runtime dirs this process has driven with reaping on -> how to reach and judge their lanes.
 _lane_dirs: dict[str, _LaneDir] = {}
 _lane_inflight: dict[tuple, int] = {}  # (runtime dir, BU_NAME) -> calls running in this process
+_shared_lanes: set[tuple[str, str]] = set()  # (runtime dir, BU_NAME) whose last call drove a browser others use too
 _lane_state_lock = threading.Lock()
 _lane_reaper_thread: Optional[threading.Thread] = None
 
@@ -1333,6 +1340,8 @@ def _reap_idle_lanes_once(now: Optional[float] = None) -> list[str]:
                 for path in (stamp, tabs):
                     with contextlib.suppress(OSError):
                         path.unlink()
+                with _lane_state_lock:
+                    _shared_lanes.discard((dir_key, name))
     return reaped
 
 
