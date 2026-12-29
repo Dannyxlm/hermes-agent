@@ -27,6 +27,9 @@ def prepare_lane_call(env: dict, code: str, session: str, task_id: str | None,
         return LaneCall(code, None, browser_cfg, busy=True)
     tabs_file = touch.tabs
     lane_key = (str(tabs_file.parent), lane) if tabs_file is not None else None
+    if lane_key is not None:
+        with cli._lane_state_lock:
+            (cli._shared_lanes.discard if private_browser else cli._shared_lanes.add)(lane_key)
     if tabs_file is not None:
         env[cli._TABS_FILE_ENV] = str(tabs_file)
         code = cli._TAB_LEDGER_PRELUDE + code
