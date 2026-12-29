@@ -396,6 +396,11 @@ def turn_user_steered() -> bool:
     return getattr(get_active_subagent_parent(), "_turn_user_steered", False) is True
 
 
+def turn_steers_owner_typed() -> bool:
+    """Whether everything that joined this turn was proven, from its stored admission, to be the owner's own typing."""
+    return getattr(get_active_subagent_parent(), "_turn_steers_owner_typed", False) is True
+
+
 # The system prompt's scheduling line while the switch is on (``agent/system_prompt.py``).
 OWNER_GUIDANCE = _CRON_PROACTIVE_BASE + (
     "On a turn the user typed here, a job you create or edit normally saves at once with no card (the tool result says "
@@ -414,9 +419,9 @@ def owner_skips_cards() -> bool:
 
 def owner_turn() -> bool:
     """The switch is on and the owner's own typed message started this turn. A turn anything has joined since
-    (a steer) is not one: another bot's message can be steered into a running turn, and nothing here tells it
-    from the owner's."""
-    return owner_skips_cards() and bool(turn_user_request()) and not turn_user_steered() \
+    (a steer) stays one only while each addition carries the same proof: another bot's message can be steered into a
+    running turn too, and one unproven steer ends it."""
+    return owner_skips_cards() and bool(turn_user_request()) and (not turn_user_steered() or turn_steers_owner_typed()) \
         and typed_by_viewer(get_active_subagent_parent())
 
 

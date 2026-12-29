@@ -34,6 +34,13 @@ def typed_by_owner(row):
     return all(is_viewer_input(r) and typed(r['payload']) for r in (row, *row.get('batch_rows', ())))
 
 
+def owner_typed_input(row, author):
+    """``typed_by_owner`` with what it leaves to its caller: no named *author* (``row_turn_author``) and no hidden or
+    notice text. The one proof for a turn's opening claim and for a queued row steered into a running turn."""
+    kind = (row['payload'].get('display_v1') or {}).get('kind')
+    return author is None and kind not in ('hidden', 'internal_notification') and typed_by_owner(row)
+
+
 def check_local_input(authority, ref, row, *, source=None):
     payload = row['payload']
     allowed = set(LOCAL_INPUT_FIELDS)

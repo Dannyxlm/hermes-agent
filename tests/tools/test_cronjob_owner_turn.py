@@ -3,12 +3,14 @@ resume, and every turn with the switch off behave as they did."""
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 import model_tools  # discovery registers cronjob_manage
 from agent import prompt_suggestion
+from agent.interrupt_control import begin_turn_steering
 from agent.subagent_lifecycle import bind_subagent_parent
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tests.agent import test_turn_job_proposals as proposals
@@ -93,6 +95,8 @@ NOT_THE_OWNERS = {
     "bot or background message": {"_turn_user_request": None},
     "bot author": {"_turn_author": {"id": "bot:x", "name": "x", "is_bot": True}},
     "something joined the turn": {"_turn_user_steered": True},
+    "something unproven joined the turn": {"_turn_user_steered": True, "_turn_steers_owner_typed": False},
+    "a proven follow-up to a turn that is not": {"admitted": False, "_turn_user_steered": True, "_turn_steers_owner_typed": True},
     "helper": {"_delegate_depth": 1}, "fork": {"_persist_disabled": True}, "cron": {"platform": "cron"},
     **{p: {"platform": p, "bound": True, "typed": True} for p in ("slack", "telegram", "photon", "api_server", "webhook")},
     "a viewer the gateway could not show is the owner": {"bound": True},
@@ -200,6 +204,100 @@ async def test_a_steer_left_over_when_the_turn_ends_does_not_run_as_the_owners(t
     finally:
         await connection.close()
     assert runs == [True, False]
+
+
+TYPED, SPOKEN = ("typed", {}), ("typed", {"voice_turn": True})
+FOLLOW_UPS = {  # what joins the owner's running turn, in order -> whether it is still all the owner's typing
+    "his own": ([TYPED], True), "two of his own": ([TYPED, TYPED], True), "from the TUI": ([("typed", {"clarify_batch": True})], True),
+    "spoken": ([SPOKEN], False), "live voice": ([("typed", {"surface": "voice-live"})], False),
+    "another person's": ([("operator", {})], False),
+    "a steer with no stored row": ([("session.steer", {})], False),
+    "a redirect with no stored row": ([("session.redirect", {})], False),
+    "his own, then another person's": ([TYPED, ("operator", {})], False),
+    "spoken, then his own": ([SPOKEN, TYPED], False),
+    "no stored row, then his own": ([("session.steer", {}), TYPED], False),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["tools", "a model request"])
+@pytest.mark.parametrize("name", FOLLOW_UPS)
+async def test_a_follow_up_keeps_the_owners_turn_only_when_its_stored_row_proves_it(store, tmp_path, monkeypatch, name, during):
+    """Real admissions steered by the real gateway verbs into the real steer seam; then the job tool asks, or not."""
+    from gateway.session_contract import SessionActor, Submission
+    from hermes_cli.goals import GoalState
+    from tests.gateway import test_prompt_queued_transfer as transfer
+    follow_ups, his = FOLLOW_UPS[name]
+    db, authority = transfer._authority(tmp_path, monkeypatch)
+    transfer.interactive(authority.persistence)
+    turn, agent, request = transfer.Turn(monkeypatch), transfer.BufferedAgent(), threading.Event()
+    vars(turn)["agent"] = agent
+    vars(agent).update(
+        _model_request_active=request, _execution_thread_id=None, _interrupt_requested=False, _executing_tools=during == "tools",
+        _pending_redirect_lock=threading.Lock(), _pending_redirect=None, _active_children_lock=threading.Lock(), _active_children=[],
+        quiet_mode=True, _turn_user_request="set it up", platform="tui", session_id="s")
+    prompt_suggestion.mark_interactive_admission(agent, interactive=True)
+    begin_turn_steering(agent)
+    operator = SessionActor("other", "owned", frozenset({"session:submit", "session:control", "session:operator"}), "cli")
+    with db:
+        await transfer._submit(authority, "running")
+        await asyncio.wait_for(turn.claimed.wait(), 30)
+        connection = transfer._connection(authority)
+        try:
+            if during == "a model request":  # a running goal yields: the queued row redirects the request
+                request.set()
+            for i, (how, extra) in enumerate(follow_ups):
+                authority.persistence.state_meta.set("goal:s", GoalState("build").to_json())
+                if how.startswith("session."):
+                    generation = authority._handle(transfer.REF).execution_generation
+                    reply = await transfer._call(connection, how, text="more", execution_generation=generation)
+                    assert reply["result"]["status"] in ("queued", "redirected"), reply
+                    claimed = await transfer._call(connection, how, text="more", execution_generation=generation, owner_typed=True)
+                    assert "error" in claimed  # a client cannot say it is the owner's
+                    continue
+                actor = operator if how == "operator" else transfer.ACTOR
+                row = await authority.submit(actor, Submission(
+                    request_id=f"f{i}", ref=transfer.REF, payload={"text": "more", **extra}, intent="queue"))
+                reply = await transfer._call(connection, "prompt.steer_queued", admission_id=row.admission_id)
+                assert "error" not in reply, reply
+            assert agent._turn_user_steered is True and agent._has_pending_redirect() is (during != "tools")
+            _switch(monkeypatch, True)
+            cards = _asking(monkeypatch, "deny")
+            with bind_subagent_parent(agent):
+                result = json.loads(registry.dispatch("cronjob_manage", {**CREATE, **KINDS["every tool"]}))
+        finally:
+            turn.release.set()
+            await transfer._drained(authority)
+    assert (result.get("success") is True, len(cards), len(store.load_jobs())) == ((True, 0, 1) if his else (False, 1, 0)), result
+
+
+@pytest.mark.parametrize("proof", [{"owner_typed": True}, {}, {"owner_typed": "yes"}])
+def test_a_follow_up_codex_takes_natively_or_before_the_loop_needs_the_proof_too(real_chat, monkeypatch, proof):
+    agent, cards, _jobs = real_chat
+    his = proof.get("owner_typed") is True
+    begin_turn_steering(agent)
+    with monkeypatch.context() as codex:
+        codex.setattr(agent, "api_mode", "codex_app_server")
+        codex.setattr(agent, "_codex_session", SimpleNamespace(request_steer=lambda text: True), raising=False)
+        assert agent.redirect("more", ticket="a", **proof) is True
+    assert agent._turn_user_steered is True and agent._turn_steers_owner_typed is his
+
+    _switch(monkeypatch, True)
+    agent.platform = "tui"
+    assert agent.steer("more", ticket="b", **proof) is True  # buffered before the turn starts
+    proposals._Provider.replies += [proposals._create("c1", "Mine", "in 20h"), _text_resp("Done.")]
+    prompt_suggestion.mark_interactive_admission(agent, interactive=True)
+    agent.run_conversation("I fly to Lisbon Thursday.", conversation_history=[], task_id="t")
+    assert cards == ([] if his else [["Mine"]])
+
+
+def test_a_hidden_or_authored_row_is_not_the_owners_typing():
+    from gateway.session_operator import owner_typed_input
+    row = {"admission_id": "a", "seq": 1, "request_id": "r1", "payload": {"text": "hi"}}
+    assert owner_typed_input(row, None) and not owner_typed_input(row, BOT)
+    for kind in ("hidden", "internal_notification"):
+        assert not owner_typed_input({**row, "payload": {"text": "hi", "display_v1": {"kind": kind}}}, None)
+    assert not owner_typed_input({**row, "payload": {"text": "hi", "api_turn_v1": {}}}, None)
 
 
 @pytest.mark.parametrize("params, typed", [
