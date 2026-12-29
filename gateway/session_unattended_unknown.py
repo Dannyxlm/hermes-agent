@@ -4,7 +4,8 @@ A turn lost across an owner restart is fenced ``unknown``: it is never replayed,
 effects are unknown. An automation delivery has nobody to ask: a cron run (``CRON_PRINCIPAL_ID``),
 a process completion or heartbeat (``automation:<route>``, ``local_automation_v1``, a native
 envelope's ``automation`` block) or a webhook delivery (``webhook_delivery``) or a Kanban card
-attempt (``kanban_card_v1``, set by the dispatcher). Pausing on it stalls every message queued
+attempt (``kanban_card_v1``, set by the dispatcher) or a scheduled wake into an existing chat (proven by
+the scheduler's own saved record, ``cron.session_delivery.admitted_wake``). Pausing on it stalls every message queued
 behind it until an operator notices (a Bot Chat sat ten hours behind one).
 
 A person's own chat message (a native messaging envelope: Telegram, Discord, Slack, WeChat, ...)
@@ -21,6 +22,7 @@ Hermes transcript notice committed in the same transaction. No second recovery s
 from __future__ import annotations
 
 import logging
+import time
 from functools import partial
 
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
@@ -49,17 +51,11 @@ def is_chat_message(row) -> bool:
     return 'native_text_v1' in payload and not str(row.get('request_id') or '').startswith('hosted:')
 
 
-def _settles_itself(row) -> bool:
-    return is_unattended(row) or is_chat_message(row)
-
-
-def _notice(group):
+def _self_settling_unknown(store, records):
+    """``(head row, notice)`` per lost execution that settles itself. Reads the scheduler's wake
+    records, so call it off the event loop."""
     from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, LOST_CHAT_TURN_NOTICE
-    return AUTOMATION_INTERRUPTED_NOTICE if all(map(is_unattended, group)) else LOST_CHAT_TURN_NOTICE
-
-
-def _self_settling_unknown(records):
-    """``(head row, notice)`` per lost execution that settles itself."""
+    from cron.session_delivery import admitted_wake
     from gateway.session_authority import admission_row
     # Resolution settles the whole execution. Even a single Desktop/TUI/API message in a batch
     # requires an explicit decision, regardless of which item came first.
@@ -67,8 +63,33 @@ def _self_settling_unknown(records):
     for record in records:
         if record.status == 'unknown':
             key = record.target_session_id, record.owner_epoch, record.generation
-            groups.setdefault(key, []).append(admission_row(record))
-    return [(group[0], _notice(group)) for group in groups.values() if all(map(_settles_itself, group))]
+            row = admission_row(record)
+            unattended = is_unattended(row) or admitted_wake(store.scope.profile_dir, record) is not None
+            groups.setdefault(key, []).append((row, unattended))
+    return [(group[0][0], AUTOMATION_INTERRUPTED_NOTICE if all(unattended for _, unattended in group)
+             else LOST_CHAT_TURN_NOTICE)
+            for group in groups.values() if all(unattended or is_chat_message(row) for row, unattended in group)]
+
+
+def _drop_missed_wakes(store, epoch, session_ids) -> None:
+    """Cancel the scheduled wakes that waited out ``WAKE_EXPIRES_S`` behind a lost turn. Settling that turn
+    (here, or a person's /discard later) runs what is queued, and days-old instructions must not run then.
+    The wake's own record reads the cancellation back as a failed delivery."""
+    from cron.session_delivery import admitted_wake, wake_missed
+    from persistence.core.errors import AuthorityRefusal
+    now = time.time()
+    for session_id in session_ids:
+        for record in store.admissions.list(session_id=session_id):
+            wake = admitted_wake(store.scope.profile_dir, record) if record.status == 'queued' else None
+            if wake is None or not wake_missed(wake, now):
+                continue
+            try:
+                store.admissions.cancel(epoch=epoch, admission_id=record.admission_id)
+            except AuthorityRefusal as exc:
+                logger.warning('Missed scheduled wake %s left queued: %s', record.admission_id, exc.reason)
+                continue
+            logger.warning('Scheduled wake %s on session %s waited too long behind a lost turn: cancelled, not run',
+                           record.admission_id, session_id)
 
 
 def settle_recovered_unattended(store, epoch) -> int:
@@ -81,12 +102,13 @@ def settle_recovered_unattended(store, epoch) -> int:
     from gateway.session_ingress_media import release_admission_media
     from persistence.core.errors import AuthorityRefusal
     records = store.admissions.list_unknown()
+    _drop_missed_wakes(store, epoch, {r.target_session_id for r in records})  # before anything can run them
     # A detached worker this owner could not verify keeps its execution out of every settlement: the
     # owner's re-check names that session and its remedy, and /discard is refused for it.
     held = {hold['admission_id'] for hold in store.worker_executions.detached_holds(epoch=epoch)}
     held_executions = {(r.target_session_id, r.owner_epoch, r.generation) for r in records if r.admission_id in held}
     records = [r for r in records if (r.target_session_id, r.owner_epoch, r.generation) not in held_executions]
-    found = _self_settling_unknown(records)
+    found = _self_settling_unknown(store, records)
     unattended = [row for row, notice in found if notice == AUTOMATION_INTERRUPTED_NOTICE]
     executions = {(row['target_session_id'], row['owner_epoch'], row['generation']) for row, _notice in found}
     for record in records:
@@ -237,8 +259,8 @@ async def settle_unattended_unknown(authority, ref) -> bool:
     store = authority_persistence(authority)
     rows = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
     settled = False
-    for row, notice in _self_settling_unknown(rows):
-        chat = not is_unattended(row)
+    for row, notice in await asyncio.to_thread(_self_settling_unknown, store, rows):
+        chat = is_chat_message(row) and not is_unattended(row)
         try:
             # The single notice is scheduled from the shielded commit callback, with the committed
             # record, so cancelling this caller can never leave a settled turn with no notice.

@@ -151,6 +151,11 @@ check before resending, even when its reply was already written before the crash
 that a lost turn finished. Turns that had settled before the crash keep their ordinary delivery. A redelivery
 re-reads the exact admission and generation before it would pause.
 
+A scheduled wake into an existing chat (`deliver: session:<id>`) settles itself the same way, silently,
+when the scheduler's own saved record matches its chat, admission and exact text; the request id alone
+proves nothing. A wake that has waited more than 24 hours behind any lost turn is cancelled at the next
+start instead of running late, and its delivery record ends as failed.
+
 A messaging user whose session is still paused this way (a lost Desktop, TUI or API turn on it) is told, through
 the adapter's ordinary reply path, that the conversation is paused and how to get it moving
 again (`/discard` the lost turn, or `/reset` to start a fresh conversation). Because only the user can lift this pause, a later message is
