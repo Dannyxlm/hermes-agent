@@ -477,10 +477,11 @@ class SessionAuthority:
         """Validate a local receipt off-loop. Only the owner loop publishes routes."""
         from gateway.config import Platform
         from gateway.session_local_recovery import prepare_local_session, publish_local_session
-        live = self.sessions[ref.session_id]
+        live, stamp = self.sessions[ref.session_id], resume_stamp(self, ref)
         if getattr(live.source, 'platform', None) != Platform.LOCAL:
-            return await authority_persistence(self).aio.call(self.physical_target, ref) if history else None
-        stamp = resume_stamp(self, ref)
+            target = await authority_persistence(self).aio.call(self.physical_target, ref) if history else None
+            check_resume(self, ref, stamp)
+            return target
         prepared = await authority_persistence(self).aio.call(self.unless_deleted, ref, partial(
             prepare_local_session, self, ref.session_id, catch_up=False))
         check_resume(self, ref, stamp)
@@ -497,9 +498,8 @@ class SessionAuthority:
         from gateway.session_events import Overtaken
         from gateway.session_onboarding import keep_from_discard
         from gateway.session_local_recovery import prepare_history
-        stamp = resume_stamp(self, ref)
         target = await self._prepare_attach(ref, history)
-        check_resume(self, ref, stamp)
+        stamp = resume_stamp(self, ref)  # after it: publishing the receipt may repair the route itself
         prepared = None
         if history:
             # A physical transcript has no route to restore. Give prepare_history
