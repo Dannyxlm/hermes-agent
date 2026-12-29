@@ -77,6 +77,29 @@ def _assert_size_cap(tmp_path, monkeypatch, name):
     assert not oversized_included
 
 
+@pytest.mark.platforms("posix")  # symlink creation needs privileges on Windows
+def test_a_link_to_an_oversize_file_is_captured_as_a_link(tmp_path):
+    """The cap judged the link by its target, so the first checkpoint of such a project never landed."""
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * (1024 * 1024 + 1))
+    work = tmp_path / "project"
+    work.mkdir()
+    link, notes = work / "data", work / "notes.txt"
+    link.symlink_to(big)
+    notes.write_text("original\n", encoding="utf-8")
+    manager = checkpoints.CheckpointManager(enabled=True, max_file_size_mb=1)
+    assert manager.ensure_checkpoint(str(work))
+    target = manager.list_checkpoints(str(work))[0]["hash"]
+    link.unlink()
+    notes.write_text("changed\n", encoding="utf-8")
+
+    assert manager.restore(str(work), target)["success"]
+
+    assert notes.read_text(encoding="utf-8") == "original\n"
+    assert link.is_symlink() and link.resolve() == big.resolve()
+    assert checkpoints._dir_size_bytes(checkpoints._store_path()) < 1024 * 1024  # the link, never its target
+
+
 def test_safe_restore_keeps_a_user_edit_whose_name_another_restored_name_globs(tmp_path):
     """`a[12].txt` restored from the plan must not also check out the user-edited `a1.txt`."""
     work = tmp_path / "project"
