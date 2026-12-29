@@ -38,7 +38,7 @@ const state: ChatBarState = {
   voice: { enabled: false, active: false }
 }
 
-function Harness() {
+function Harness({ onAttachPastedText }: { onAttachPastedText?: (text: string) => boolean }) {
   // The adapter's message generic infers to `never` from an empty array, so the
   // empty store is typed explicitly. The runtime itself is only here to satisfy
   // ChatBar's provider; nothing in this test reads it.
@@ -57,6 +57,7 @@ function Harness() {
             busy={false}
             disabled={false}
             gateway={null}
+            onAttachPastedText={onAttachPastedText}
             onCancel={vi.fn()}
             onSubmit={vi.fn(async () => true)}
             state={state}
@@ -109,5 +110,29 @@ describe('a pasted URL survives the paste', () => {
     // …and nothing was attached above the composer.
     expect(mainComposerScope.$attachments.get()).toEqual([])
     expect(event.defaultPrevented).toBe(true)
+  })
+})
+
+describe('a long dictated paste', () => {
+  afterEach(() => {
+    mainComposerScope.clear()
+  })
+
+  it('stays editable in the composer, while a multi-line paste of that size is attached', () => {
+    const onAttachPastedText = vi.fn(() => true)
+    const { container } = render(<Harness onAttachPastedText={onAttachPastedText} />)
+    const editor = container.querySelector<HTMLElement>(`[data-slot="${RICH_INPUT_SLOT}"]`)!
+    const dictated = 'and then we talked about it '.repeat(150).trim()
+
+    pasteInto(editor, dictated)
+
+    expect(composerPlainText(editor)).toContain(dictated)
+    expect(onAttachPastedText).not.toHaveBeenCalled()
+
+    const multiLine = dictated.replaceAll(' and', '\nand')
+    pasteInto(editor, multiLine)
+
+    expect(onAttachPastedText).toHaveBeenCalledWith(multiLine, expect.any(Function))
+    expect(composerPlainText(editor)).not.toContain('\n')
   })
 })

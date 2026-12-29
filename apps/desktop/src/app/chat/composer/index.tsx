@@ -1065,7 +1065,7 @@ export const ChatBar = memo(function ChatBar({
       }
     }
 
-    // A paste past the large-paste threshold becomes a `.txt` attachment chip
+    // A paste past its large-paste limit becomes a `.txt` attachment chip
     // instead of flooding the composer.
     // The instruction the user types stays in the input; the pasted source
     // material rides along as a file. Falls back to inline insertion if the
