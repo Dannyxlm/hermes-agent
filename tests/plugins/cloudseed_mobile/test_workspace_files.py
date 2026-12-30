@@ -1,5 +1,6 @@
 """Contained native files routes, using synthetic roots only."""
 import os
+import sqlite3
 import pytest
 from fastapi import HTTPException
 from tests.plugins.test_cloudseed_mobile import client as _client, P
@@ -201,6 +202,15 @@ def test_media_path_opens_media_in_a_workspace_the_profile_can_browse(client):
                  other / 'escape.png'):
         assert get(path).status_code == 403, path
     assert get(f'{other}/../../{outside.name}/x.png').status_code == 400
+
+    # A workspace registered inside a private folder doesn't open that folder by absolute path.
+    with sqlite3.connect(home / 'projects.db') as db:
+        db.execute('CREATE TABLE projects (id, name, archived)')
+        db.execute('CREATE TABLE project_folders (project_id, path)')
+        db.execute("INSERT INTO projects VALUES (1, 'Private', 0)")
+        db.execute('INSERT INTO project_folders VALUES (1, ?)', (str(other / 'outputs/private'),))
+    assert str(other / 'outputs/private') in [w['root_path'] for w in c.get(P + '/workspaces?profile=default').json()['items']]
+    assert get(other / 'outputs/private/x.png').status_code == 403
     c.headers.pop('Authorization')
     assert get(other / 'round-5/colours.png').status_code == 401
 
