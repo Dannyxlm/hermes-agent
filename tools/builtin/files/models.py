@@ -14,6 +14,13 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple
 
 
+class BackendPath(str):
+    """A path ``Shell.expand_path`` already put in the backend's spelling, which it returns unchanged. When the
+    host workspace lies under the mount path, a container path also reads as a host one: translating it
+    again would name another file."""
+    __slots__ = ()
+
+
 @dataclass
 class ReadResult:
     """Result from reading a file."""
