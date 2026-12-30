@@ -36,7 +36,7 @@ from tools.builtin.files.binary import has_binary_extension
 from tools.builtin.files.fuzzy import ReplacementTooLarge, boundary_note, fuzzy_find_and_replace
 from agent.file_safety import get_read_block_error, get_write_denied_error
 from tools.builtin.files.models import (
-    EntrySnapshot, ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
+    BackendPath, EntrySnapshot, ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings,
     _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination,
     page_chunks, settle_tail, skip_dense_prefix, tail_offset, tail_start)
@@ -463,12 +463,16 @@ class Shell:
         """Expand ``~`` / ``~user`` via the backend's shell (its HOME, not the
         host's). A host path under the configured workspace mount is rewritten
         to that container path first, so a Windows drive path is readable
-        inside Docker. Must run BEFORE shell escaping — ~ doesn't expand in quotes."""
+        inside Docker. Must run BEFORE shell escaping — ~ doesn't expand in quotes.
+        Repeating it changes nothing (``BackendPath``)."""
+        return path if not path or isinstance(path, BackendPath) else BackendPath(self._backend_spelling(path))
+
+    def _backend_spelling(self, path: str) -> str:
         host_root, container_root = self.host_mount()
         translated = translate_mounted_host_path(path, host_root, container_root)
         if translated:
             return translated
-        if not path or not path.startswith("~"):
+        if not path.startswith("~"):
             return path
         result = self.run("echo $HOME", cwd=self.lookup_cwd())
         if result.exit_code == 0 and result.stdout.strip():
@@ -1679,11 +1683,12 @@ class ShellFileOperations(FileOperations):
 
     def _opened_path(self, path: str) -> str:
         """``path`` as a write guard must judge it: the file a command on this backend opens. A relative
-        name is opened in the shell's live directory, never in this process's."""
+        name is opened in the shell's live directory, never in this process's. Every command ``cd``s to that
+        directory as spelled, so only its ``~`` is expanded: it is never a host path to translate."""
         path, cwd = self._expand_path(path), self.shell.cwd
         if not path or path.startswith(("/", "~")) or not cwd.startswith(("/", "~")):
             return path  # ``~`` is ``_expand_path``'s to resolve; a drive cwd has its own absolute forms
-        return self._expand_path(posixpath.join(cwd, path))
+        return posixpath.join(self._expand_path(cwd) if cwd.startswith("~") else cwd, path)
 
     def write_denied(self, path: str) -> Optional[str]:
         """Why writing ``path`` on this backend is refused, or None."""

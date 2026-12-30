@@ -423,6 +423,41 @@ class TestApprovalGatedPathsStayInsideSafeRoot:
         else:
             assert "HERMES_WRITE_SAFE_ROOT" in result.get("error", "") and unchanged, result
 
+    @pytest.mark.parametrize("safe", ["ok", "proj"])
+    @pytest.mark.parametrize("call", [
+        {"name": "write_file", "path": "{host}/new.txt", "content": "x"},
+        {"name": "patch", "path": "{host}/old.txt", "old_string": "old", "new_string": "new"},
+        {"name": "patch", "patch": "*** Begin Patch\n*** Add File: {host}/new.txt\n+x\n*** End Patch"},
+        {"name": "patch", "patch": "*** Begin Patch\n*** Add File: new.txt\n+x\n*** End Patch"},
+        {"name": "patch", "patch": "*** Begin Patch\n*** Update File: old.txt\n@@\n-old\n+new\n*** End Patch"},
+        {"name": "patch", "patch": "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch"},
+    ])
+    def test_host_workspace_under_the_mount_path_is_translated_once(self, tmp_path, monkeypatch, call, safe):
+        # <mount>/proj is shown at <mount>, so <mount>/proj/proj/ok is opened as <mount>/proj/ok. Translated
+        # again, that names <mount>/ok: another file, which must be neither judged nor written instead.
+        from tools.builtin.files import tool as file_tools
+
+        mount = self._mounted_file_ops(tmp_path, monkeypatch)
+        env = file_tools._get_file_ops().env
+        monkeypatch.setattr(type(env), "host_cwd", str(mount / "proj"))
+        monkeypatch.setattr(type(env), "uses_host_filesystem", False, raising=False)
+        monkeypatch.setattr("tools.builtin.files.guards._resolved_or_raw",
+                            lambda p, task_id="default": str(mount / safe / p))
+        monkeypatch.setenv("HERMES_WRITE_SAFE_ROOT", str(mount / safe))
+        opened, other = mount / "proj" / "ok", mount / "ok"
+        for directory in (opened, other):
+            directory.mkdir(parents=True)
+            (directory / "old.txt").write_text("old\n")
+        env.cwd = str(opened)
+        args = {k: v.replace("{host}", str(mount / "proj" / "proj" / "ok")) for k, v in call.items()}
+        result = json.loads(getattr(file_tools, args.pop("name") + "_tool")(**args))
+        unchanged = {f.name: f.read_text() for f in opened.iterdir()} == {"old.txt": "old\n"}
+        assert {f.name: f.read_text() for f in other.iterdir()} == {"old.txt": "old\n"}, result
+        if safe == "proj":
+            assert not result.get("error") and not unchanged, result
+        else:
+            assert "HERMES_WRITE_SAFE_ROOT" in result.get("error", "") and unchanged, result
+
     @pytest.mark.parametrize("ops", [
         "*** Add File: {host}/a.txt\n+a\n*** Add File: {outside}\n+b",
         "*** Update File: {outside}\n@@\n-old\n+new\n*** Delete File: {host}/keep.txt",
