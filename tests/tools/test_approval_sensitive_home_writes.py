@@ -400,6 +400,29 @@ class TestApprovalGatedPathsStayInsideSafeRoot:
         assert "HERMES_WRITE_SAFE_ROOT" in result.get("error", ""), result
         assert {f.name: f.read_text() for f in elsewhere.iterdir()} == {"old.txt": "old\n"}
 
+    @pytest.mark.parametrize("live", ["elsewhere", "container"])
+    @pytest.mark.parametrize("op", ["Add File: new.txt\n+x", "Update File: old.txt\n@@\n-old\n+new", "Delete File: old.txt",
+                                    "Move File: old.txt -> moved.txt"])
+    def test_relative_header_is_judged_in_the_directory_the_backend_writes_it_in(self, tmp_path, monkeypatch, op, live):
+        # The session's recorded directory and this process are inside the safe root; only the shell's own one decides.
+        from tools.builtin.files import tool as file_tools
+
+        container = self._mounted_file_ops(tmp_path, monkeypatch)
+        env = file_tools._get_file_ops().env
+        monkeypatch.setattr(type(env), "uses_host_filesystem", False, raising=False)
+        monkeypatch.setattr("tools.builtin.files.guards._resolved_or_raw", lambda p, task_id="default": str(container / p))
+        monkeypatch.chdir(container)
+        directory = tmp_path / live
+        directory.mkdir(exist_ok=True)
+        (directory / "old.txt").write_text("old\n")
+        env.cwd = str(directory)
+        result = json.loads(file_tools.patch_tool(mode="patch", patch=f"*** Begin Patch\n*** {op}\n*** End Patch"))
+        unchanged = {f.name: f.read_text() for f in directory.iterdir()} == {"old.txt": "old\n"}
+        if live == "container":
+            assert not result.get("error") and not unchanged, result
+        else:
+            assert "HERMES_WRITE_SAFE_ROOT" in result.get("error", "") and unchanged, result
+
     @pytest.mark.parametrize("ops", [
         "*** Add File: {host}/a.txt\n+a\n*** Add File: {outside}\n+b",
         "*** Update File: {outside}\n@@\n-old\n+new\n*** Delete File: {host}/keep.txt",
