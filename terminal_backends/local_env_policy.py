@@ -791,5 +791,8 @@ _ALWAYS_STRIP_FOLDED: frozenset[str] = frozenset(k.upper() for k in _ALWAYS_STRI
 
 
 def _is_always_strip(key: str) -> bool:
-    """Tier 1 by name: :data:`_ALWAYS_STRIP_FOLDED` plus 1Password's :func:`_is_op_vault_auth` names."""
-    return key.upper() in _ALWAYS_STRIP_FOLDED or _is_op_vault_auth(key)
+    """Tier 1 by name: :data:`_ALWAYS_STRIP_FOLDED` (including numbered rotation siblings
+    ``<KEY>_2``, ...) plus 1Password's :func:`_is_op_vault_auth` names."""
+    upper = key.upper()
+    base = _NUMBERED_SIBLING_RE.sub("", upper)
+    return upper in _ALWAYS_STRIP_FOLDED or base in _ALWAYS_STRIP_FOLDED or _is_op_vault_auth(key)

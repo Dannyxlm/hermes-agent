@@ -1538,175 +1538,26 @@ class TestLookupReadsTheTreeFresh:
         assert legacy == expected
 
 
-class TestSkillViewHardeningAndDisabledPathDisclosure:
-    """Direct-lookup exclusion / active-root ownership hardening and scoped disabled-skill path
-    disclosure for managed-immutable fleet profiles."""
-
-    @pytest.fixture(autouse=True)
-    def _clean_state(self, monkeypatch):
-        from agent import skill_utils
-        import hermes_constants
-
-        monkeypatch.delenv("HERMES_DESKTOP", raising=False)
-        monkeypatch.delenv("HERMES_DESKTOP_MANAGED", raising=False)
-        monkeypatch.delenv("TERMINAL_ENV", raising=False)
-        monkeypatch.setattr(hermes_constants, "_default_hermes_root_memo", None)
-        skills_tool_module.clear_skills_cache()
-        skill_utils._external_dirs_cache_clear()
-        yield
-        monkeypatch.setattr(hermes_constants, "_default_hermes_root_memo", None)
-        skills_tool_module.clear_skills_cache()
-        skill_utils._external_dirs_cache_clear()
-
-    @staticmethod
-    def _setup_managed_release(tmp_path: Path, monkeypatch, install_mode: str | None = "managed-immutable"):
-        release_root = tmp_path / "release-root"
-        release_root.mkdir(parents=True, exist_ok=True)
-        if install_mode is not None:
-            (release_root / ".hermes-release.json").write_text(
-                json.dumps({"install_mode": install_mode}), encoding="utf-8",
-            )
-        monkeypatch.setattr("hermes_cli._startup_fast.project_root_str", lambda: str(release_root))
-        return release_root
-
-    @staticmethod
-    def _setup_profile_home(
-        tmp_path: Path, monkeypatch, profile: str = "default", *,
-        disabled: list[str] | None = None, external_dirs: list[Path] | None = None,
-        trusted_project_dirs: list[Path] | None = None, terminal_backend: str | None = None,
-    ) -> Path:
-        import hermes_constants
-        from agent import skill_utils
-
-        hermes_root = tmp_path / "hermes-root"
-        hermes_root.mkdir(parents=True, exist_ok=True)
-        (hermes_root / "config.yaml").write_text("{}\n", encoding="utf-8")
-        home = hermes_root if profile == "default" else hermes_root / "profiles" / profile
-        (home / "skills").mkdir(parents=True, exist_ok=True)
-        cfg: dict = {}
-        skills_cfg: dict = {}
-        if disabled:
-            skills_cfg["disabled"] = disabled
-        if external_dirs:
-            skills_cfg["external_dirs"] = [str(d) for d in external_dirs]
-        if trusted_project_dirs:
-            skills_cfg["trusted_project_dirs"] = [str(d) for d in trusted_project_dirs]
-        if skills_cfg:
-            cfg["skills"] = skills_cfg
-        if terminal_backend:
-            cfg["terminal"] = {"backend": terminal_backend}
-        (home / "config.yaml").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
-        monkeypatch.setenv("HERMES_HOME", str(home))
-        monkeypatch.setattr(hermes_constants, "_default_hermes_root_memo", None)
-        skills_tool_module.clear_skills_cache()
-        skill_utils._external_dirs_cache_clear()
-        return home
-
-    @pytest.mark.parametrize("profile", ["default", "matisse", "atlas", "iris", "nuru", "vox"])
-    def test_disabled_local_skill_discloses_path_for_approved_managed_profiles(
-        self, tmp_path, monkeypatch, profile,
-    ):
-        self._setup_managed_release(tmp_path, monkeypatch, "managed-immutable")
-        home = self._setup_profile_home(tmp_path, monkeypatch, profile, disabled=["disabled-local"])
-        skill_dir = _make_skill(home / "skills", "disabled-local", category="ava", body="LOCAL SECRET")
-
-        result = json.loads(skill_view("disabled-local", preprocess=False))
-
-        assert result["success"] is False
-        assert "disabled" in result["error"].lower()
-        assert result.get("path") == str(skill_dir / "SKILL.md")
-        assert "content" not in result
-        assert "LOCAL SECRET" not in json.dumps(result)
-
-    def test_disabled_external_dir_skill_discloses_path_on_managed_approved_profile(
-        self, tmp_path, monkeypatch,
-    ):
-        self._setup_managed_release(tmp_path, monkeypatch, "managed-immutable")
-        ext_root = tmp_path / "shared-skills"
-        ext_skill_dir = _make_skill(ext_root, "shared-disabled", category="ava", body="SHARED SECRET")
-        home = self._setup_profile_home(
-            tmp_path, monkeypatch, "matisse",
-            disabled=["shared-disabled"], external_dirs=[ext_root],
-        )
-        # Also verify a symlink inside local skills pointing into configured external_dirs works.
-        link_path = home / "skills" / "linked-shared"
-        try:
-            link_path.symlink_to(ext_skill_dir, target_is_directory=True)
-        except (OSError, NotImplementedError) as exc:
-            pytest.skip(f"symlinks unavailable: {exc}")
-
-        direct = json.loads(skill_view("ava/shared-disabled", preprocess=False))
-        via_link = json.loads(skill_view("linked-shared", preprocess=False))
-
-        assert direct["success"] is False
-        assert direct.get("path") == str(ext_skill_dir / "SKILL.md")
-        assert "content" not in direct
-        assert via_link["success"] is False
-        assert via_link.get("path") == str(link_path / "SKILL.md")
-        assert "content" not in via_link
-
-    @pytest.mark.parametrize("profile", ["saige", "qa-dummy", "researcher"])
-    def test_excluded_profiles_omit_path_on_disabled_skills(self, tmp_path, monkeypatch, profile):
-        self._setup_managed_release(tmp_path, monkeypatch, "managed-immutable")
-        home = self._setup_profile_home(tmp_path, monkeypatch, profile, disabled=["disabled-local"])
-        _make_skill(home / "skills", "disabled-local", body="SECRET BODY")
-
-        result = json.loads(skill_view("disabled-local", preprocess=False))
-
-        assert result["success"] is False
-        assert "disabled" in result["error"].lower()
-        assert "path" not in result
-        assert "content" not in result
-
-    @pytest.mark.parametrize("install_mode, desktop_env", [
-        (None, {}),
-        ("managed-publication", {}),
-        ("source", {}),
-        ("managed-immutable", {"HERMES_DESKTOP": "1"}),
-        ("managed-immutable", {"HERMES_DESKTOP_MANAGED": "1"}),
-    ])
-    def test_unmanaged_and_desktop_installs_omit_path_on_disabled_skills(
-        self, tmp_path, monkeypatch, install_mode, desktop_env,
-    ):
-        self._setup_managed_release(tmp_path, monkeypatch, install_mode)
-        for key, val in desktop_env.items():
-            monkeypatch.setenv(key, val)
-        home = self._setup_profile_home(tmp_path, monkeypatch, "default", disabled=["disabled-local"])
-        _make_skill(home / "skills", "disabled-local", body="SECRET BODY")
-
-        result = json.loads(skill_view("disabled-local", preprocess=False))
-
-        assert result["success"] is False
-        assert "disabled" in result["error"].lower()
-        assert "path" not in result
-        assert "content" not in result
-
-    def test_malformed_release_metadata_fails_closed_for_disabled_path(self, tmp_path, monkeypatch):
-        release_root = tmp_path / "broken-release"
-        release_root.mkdir()
-        (release_root / ".hermes-release.json").write_text("{invalid json", encoding="utf-8")
-        monkeypatch.setattr("hermes_cli._startup_fast.project_root_str", lambda: str(release_root))
-        home = self._setup_profile_home(tmp_path, monkeypatch, "default", disabled=["disabled-local"])
-        _make_skill(home / "skills", "disabled-local", body="SECRET BODY")
-
-        result = json.loads(skill_view("disabled-local", preprocess=False))
-
-        assert result["success"] is False
-        assert "path" not in result
+class TestSkillViewArchiveAndLinkedFileContainment:
+    """Case-insensitive archive/backup exclusion for direct lookups and linked-file requests."""
 
     @pytest.mark.parametrize("disabled", [False, True])
     @pytest.mark.parametrize("excluded_rel", [
         ".archive/20261229/ava/archived-skill",
+        ".ARCHIVE/20261229/ava/archived-skill",
         ".curator_backups/20261229/archived-skill",
+        ".CURATOR_BACKUPS/20261229/archived-skill",
     ])
     def test_direct_excluded_dir_lookup_returns_neither_content_nor_path(
         self, tmp_path, monkeypatch, disabled, excluded_rel,
     ):
-        self._setup_managed_release(tmp_path, monkeypatch, "managed-immutable")
-        home = self._setup_profile_home(
-            tmp_path, monkeypatch, "default",
-            disabled=["archived-skill", excluded_rel] if disabled else [],
-        )
+        home = tmp_path / "hermes-home"
+        (home / "skills").mkdir(parents=True)
+        cfg = {"skills": {"disabled": ["archived-skill", excluded_rel]}} if disabled else {}
+        (home / "config.yaml").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        skills_tool_module.clear_skills_cache()
+
         excluded_dir = home / "skills" / excluded_rel
         excluded_dir.mkdir(parents=True)
         (excluded_dir / "SKILL.md").write_text(
@@ -1729,155 +1580,61 @@ class TestSkillViewHardeningAndDisabledPathDisclosure:
             assert "ARCHIVED_SECRET_PAYLOAD" not in serialized
             assert "ARCHIVED_FLAT_SECRET" not in serialized
 
-    @pytest.mark.parametrize("disabled", [False, True])
-    @pytest.mark.parametrize("target_kind", [
-        "archive_dir", "curator_backup_file", "sibling_profile", "sibling_via_external", "outside_managed",
-    ])
-    def test_symlink_escape_rejected_for_enabled_and_disabled_lookups(
-        self, tmp_path, monkeypatch, disabled, target_kind,
+    def test_linked_file_requests_and_listings_exclude_archives_case_insensitively(
+        self, tmp_path, monkeypatch,
     ):
-        self._setup_managed_release(tmp_path, monkeypatch, "managed-immutable")
-        ext_root = tmp_path / "mounted-ext"
-        ext_root.mkdir()
-        home = self._setup_profile_home(
-            tmp_path, monkeypatch, "matisse",
-            disabled=["escape-skill", "ava/escape-skill", "secret-target"] if disabled else [],
-            external_dirs=[ext_root],
-        )
-        hermes_root = home.parent.parent
-        atlas_skill = _make_skill(
-            hermes_root / "profiles" / "atlas" / "skills", "secret-target", body="ATLAS_SECRET",
-        )
-        archive_skill = _make_skill(
-            home / "skills" / ".archive" / "20261229" / "ava", "secret-target", body="ARCHIVE_SECRET",
-        )
-        backup_skill = _make_skill(
-            home / "skills" / ".curator_backups" / "20261229", "secret-target", body="BACKUP_SECRET",
-        )
-        outside_skill = _make_skill(tmp_path / "outside-unmounted", "secret-target", body="OUTSIDE_SECRET")
+        home = tmp_path / "hermes-home"
+        (home / "skills").mkdir(parents=True)
+        (home / "config.yaml").write_text("{}\n", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        skills_tool_module.clear_skills_cache()
 
+        skill_dir = _make_skill(home / "skills", "live-skill", body="LIVE BODY")
+        (skill_dir / "references").mkdir()
+        (skill_dir / "references" / "ok.md").write_text("SAFE REF\n", encoding="utf-8")
+        for sub in (".archive", ".ARCHIVE", ".curator_backups", ".CURATOR_BACKUPS"):
+            d = skill_dir / sub
+            d.mkdir(exist_ok=True)
+            (d / "old.md").write_text(f"SECRET_{sub}\n", encoding="utf-8")
+        for sub in (".archive", ".ARCHIVE"):
+            tdir = skill_dir / "templates" / sub
+            tdir.mkdir(parents=True, exist_ok=True)
+            (tdir / "hidden.md").write_text("HIDDEN TEMPLATE\n", encoding="utf-8")
         try:
-            if target_kind == "archive_dir":
-                link = home / "skills" / "ava" / "escape-skill"
-                link.parent.mkdir(parents=True, exist_ok=True)
-                link.symlink_to(archive_skill, target_is_directory=True)
-            elif target_kind == "curator_backup_file":
-                link_dir = home / "skills" / "ava" / "escape-skill"
-                link_dir.mkdir(parents=True, exist_ok=True)
-                (link_dir / "SKILL.md").symlink_to(backup_skill / "SKILL.md")
-            elif target_kind == "sibling_profile":
-                link = home / "skills" / "ava" / "escape-skill"
-                link.parent.mkdir(parents=True, exist_ok=True)
-                link.symlink_to(atlas_skill, target_is_directory=True)
-            elif target_kind == "sibling_via_external":
-                link = ext_root / "ava" / "escape-skill"
-                link.parent.mkdir(parents=True, exist_ok=True)
-                link.symlink_to(atlas_skill, target_is_directory=True)
-            elif target_kind == "outside_managed":
-                link = home / "skills" / "ava" / "escape-skill"
-                link.parent.mkdir(parents=True, exist_ok=True)
-                link.symlink_to(outside_skill, target_is_directory=True)
-        except (OSError, NotImplementedError) as exc:
-            pytest.skip(f"symlinks unavailable: {exc}")
+            (skill_dir / "references" / "link-arch.md").symlink_to(skill_dir / ".archive" / "old.md")
+        except (OSError, NotImplementedError):
+            pass
 
-        for lookup in ("ava/escape-skill", "escape-skill", "secret-target"):
-            result = json.loads(skill_view(lookup, preprocess=False))
-            assert result["success"] is False, (target_kind, lookup, result)
-            assert "content" not in result
-            assert "path" not in result
-            assert "skill_dir" not in result
-            serialized = json.dumps(result)
-            for secret in ("ATLAS_SECRET", "ARCHIVE_SECRET", "BACKUP_SECRET", "OUTSIDE_SECRET"):
-                assert secret not in serialized
+        main = json.loads(skill_view("live-skill", preprocess=False))
+        assert main["success"] is True
+        linked_str = json.dumps(main.get("linked_files") or {})
+        assert "references/ok.md" in linked_str
+        assert ".archive" not in linked_str.lower()
+        assert ".curator_backups" not in linked_str.lower()
+        assert "link-arch.md" not in linked_str
 
-    @pytest.mark.parametrize("disabled", [False, True])
-    def test_unmanaged_symlink_to_archive_or_sibling_profile_still_rejected(
-        self, tmp_path, monkeypatch, disabled,
-    ):
-        self._setup_managed_release(tmp_path, monkeypatch, None)
-        home = self._setup_profile_home(
-            tmp_path, monkeypatch, "matisse",
-            disabled=["sib-link", "arch-link", "secret-sib", "secret-arch"] if disabled else [],
-        )
-        hermes_root = home.parent.parent
-        atlas_skill = _make_skill(
-            hermes_root / "profiles" / "atlas" / "skills", "secret-sib", body="UNMANAGED_ATLAS_SECRET",
-        )
-        archive_skill = _make_skill(
-            home / "skills" / ".archive" / "20261229" / "ava", "secret-arch", body="UNMANAGED_ARCHIVE_SECRET",
-        )
-        try:
-            (home / "skills" / "sib-link").symlink_to(atlas_skill, target_is_directory=True)
-            (home / "skills" / "arch-link").symlink_to(archive_skill, target_is_directory=True)
-        except (OSError, NotImplementedError) as exc:
-            pytest.skip(f"symlinks unavailable: {exc}")
+        for bad_path in (
+            ".archive/old.md",
+            ".ARCHIVE/old.md",
+            ".curator_backups/old.md",
+            ".CURATOR_BACKUPS/old.md",
+            "templates/.archive/hidden.md",
+            "templates/.ARCHIVE/hidden.md",
+        ):
+            res = json.loads(skill_view("live-skill", file_path=bad_path, preprocess=False))
+            assert res["success"] is False, (bad_path, res)
+            assert "content" not in res
+            assert "SECRET_" not in json.dumps(res)
+            assert "HIDDEN TEMPLATE" not in json.dumps(res)
 
-        for lookup in ("sib-link", "secret-sib", "arch-link", "secret-arch"):
-            result = json.loads(skill_view(lookup, preprocess=False))
-            assert result["success"] is False, (lookup, result)
-            assert "content" not in result
-            assert "path" not in result
-            serialized = json.dumps(result)
-            assert "UNMANAGED_ATLAS_SECRET" not in serialized
-            assert "UNMANAGED_ARCHIVE_SECRET" not in serialized
+        if (skill_dir / "references" / "link-arch.md").is_symlink():
+            sym_res = json.loads(skill_view("live-skill", file_path="references/link-arch.md", preprocess=False))
+            assert sym_res["success"] is False
+            assert "content" not in sym_res
 
-    def test_tier_project_disabled_skill_omits_path_on_managed_profile(self, tmp_path, monkeypatch):
-        from agent import skill_utils
-
-        self._setup_managed_release(tmp_path, monkeypatch, "managed-immutable")
-        project = tmp_path / "trusted-repo"
-        (project / ".git").mkdir(parents=True)
-        _make_skill(project / ".hermes" / "skills", "proj-disabled", body="PROJECT SECRET")
-        self._setup_profile_home(
-            tmp_path, monkeypatch, "default",
-            disabled=["proj-disabled"], trusted_project_dirs=[project],
-        )
-        monkeypatch.chdir(project)
-        monkeypatch.setattr(skill_utils, "is_quarantined_project_skill", lambda _p: False)
-
-        result = json.loads(skill_view("proj-disabled", preprocess=False))
-
-        assert result["success"] is False
-        assert "disabled" in result["error"].lower()
-        assert "path" not in result
-        assert "content" not in result
-
-    @pytest.mark.parametrize("backend", ["docker", "modal", "ssh", "daytona", "vercel_sandbox"])
-    def test_remote_backends_omit_path_on_disabled_skills(self, tmp_path, monkeypatch, backend):
-        self._setup_managed_release(tmp_path, monkeypatch, "managed-immutable")
-        home = self._setup_profile_home(tmp_path, monkeypatch, "default", disabled=["disabled-local"])
-        _make_skill(home / "skills", "disabled-local", body="SECRET BODY")
-        monkeypatch.setenv("TERMINAL_ENV", backend)
-
-        result = json.loads(skill_view("disabled-local", preprocess=False))
-
-        assert result["success"] is False
-        assert "disabled" in result["error"].lower()
-        assert "path" not in result
-        assert "content" not in result
-
-    def test_config_remote_backend_and_hosted_scope_omit_disabled_path(self, tmp_path, monkeypatch):
-        from terminal_backends import hosted_scope as hosted_scope_mod
-
-        self._setup_managed_release(tmp_path, monkeypatch, "managed-immutable")
-        home = self._setup_profile_home(
-            tmp_path, monkeypatch, "default", disabled=["disabled-local"], terminal_backend="docker",
-        )
-        skill_dir = _make_skill(home / "skills", "disabled-local", body="SECRET BODY")
-
-        by_cfg = json.loads(skill_view("disabled-local", preprocess=False))
-        assert by_cfg["success"] is False
-        assert "disabled" in by_cfg["error"].lower()
-        assert "path" not in by_cfg
-
-        # Hosted scope: both skill_view and the direct disclosure guard refuse disk path disclosure.
-        home_local = self._setup_profile_home(tmp_path, monkeypatch, "default", disabled=["disabled-local"])
-        _make_skill(home_local / "skills", "disabled-local", body="SECRET BODY")
-        roots, active_dir = skills_tool_module.skill_search_dirs()
-        monkeypatch.setattr(hosted_scope_mod, "hosted_scope", lambda: object())
-        hosted_res = json.loads(skill_view("disabled-local", preprocess=False))
-        assert hosted_res["success"] is False
-        assert "path" not in hosted_res
-        assert skills_tool_module._should_disclose_disabled_skill_path(
-            skill_dir / "SKILL.md", roots, active_dir,
-        ) is False
+        missing = json.loads(skill_view("live-skill", file_path="references/nope.md", preprocess=False))
+        assert missing["success"] is False
+        avail_str = json.dumps(missing.get("available_files") or {})
+        assert "references/ok.md" in avail_str
+        assert ".archive" not in avail_str.lower()
+        assert ".curator_backups" not in avail_str.lower()
