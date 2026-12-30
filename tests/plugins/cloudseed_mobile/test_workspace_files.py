@@ -155,6 +155,35 @@ def test_native_media_originals_profile_scope_and_symlinks(client):
     assert c.get(P + '/workspace-files/download', params={'profile': 'default', 'media_path': str(home / 'images/upload.png')}).status_code == 401
 
 
+def test_media_path_opens_media_in_a_workspace_the_profile_can_browse(client):
+    """A chat in one workspace shows a picture saved in another: the app has only its absolute path."""
+    c, home = client
+    root, _wid = setup_root(c, home)
+    other = root.parent / 'Other'
+    (other / 'round-5').mkdir(parents=True)
+    (other / 'round-5/colours.png').write_bytes(b'picture')
+    (other / 'clip.mp4').write_bytes(b'0123456789')
+    def get(path, route='download', **kwargs):
+        return c.get(P + '/workspace-files/' + route, params={'profile': 'default', 'media_path': str(path)}, **kwargs)
+    assert (get(other / 'round-5/colours.png').status_code, get(other / 'round-5/colours.png').content) == (200, b'picture')
+    assert get(other / 'clip.mp4', 'stream', headers={'Range': 'bytes=2-5'}).content == b'2345'
+    assert get(other / 'round-5/missing.png').status_code == 404
+
+    # The workspace route's own refusals still hold, and nothing outside a workspace opens.
+    outside = root.parent.parent / ('outside-' + home.name)
+    for folder in (outside, other / 'outputs/private', other / 'secrets'):
+        folder.mkdir(parents=True)
+        (folder / 'x.png').write_bytes(b'no')
+    (other / 'notes.txt').write_text('no')
+    (other / 'escape.png').symlink_to(outside / 'x.png')
+    for path in (outside / 'x.png', other / 'outputs/private/x.png', other / 'secrets/x.png', other / 'notes.txt',
+                 other / 'escape.png'):
+        assert get(path).status_code == 403, path
+    assert get(f'{other}/../../{outside.name}/x.png').status_code == 400
+    c.headers.pop('Authorization')
+    assert get(other / 'round-5/colours.png').status_code == 401
+
+
 def test_producer_resolved_legacy_media_and_browser_screenshots(client):
     from hermes_constants import get_hermes_dir, set_hermes_home_override, reset_hermes_home_override
     c, home = client

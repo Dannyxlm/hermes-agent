@@ -350,7 +350,7 @@ def read_file(profile,wid,path,reveal=False,generation=False):
 
 
 def media_open(profile,path):
-    """Original native attachments and accepted Paper card files, without granting the profile/config tree."""
+    """Native attachments, accepted Paper card files and workspace media, without granting the profile/config tree."""
     check_profile(profile)
     target=Path(path)
     if not target.is_absolute(): raise HTTPException(400,'Absolute media path required')
@@ -373,6 +373,12 @@ def media_open(profile,path):
     except FileNotFoundError: raise HTTPException(404,'File not found') from None
     except OSError: raise HTTPException(403,'File access denied') from None
     if fd is not None: return fd
+    # A chat can show media from a workspace other than its own. The app then only has the absolute path, so
+    # match it to a workspace this profile can already browse and open it by that route's own rules.
+    if target.suffix.lower() in allowed:
+        for item in sorted(workspaces(profile)['items'],key=lambda w:len(w['root_path']),reverse=True):
+            if target.is_relative_to(item['root_path']):
+                return file_open(profile,item['id'],str(target.relative_to(item['root_path'])))
     raise HTTPException(403,'Path outside profile media roots')
 
 
