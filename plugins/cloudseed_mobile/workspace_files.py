@@ -41,6 +41,8 @@ MAX_ENTRIES = 5000
 MAX_DEPTH = 6
 SCAN_SECONDS = 0.25
 DENIED = {'mcp-tokens','pairing','google_token.json','google_oauth_pending.json','google_oauth.json','webhook_subscriptions.json','bws_cache.json','bws_cache.enc.json','.anthropic_oauth.json','auth.lock','.hg','.svn','.cache','.next','.turbo','build','dist','target','.ssh','.aws','.azure','.gnupg','.config','.hermes','credentials','secrets','sessions','profiles','state.db','projects.db','auth.json','auth.sqlite','credential_store.json','config.yaml','.git','node_modules','__pycache__','.venv','venv'}
+# Left out of browsing as clutter, not as secrets: a finished picture, video or document in one still opens by name.
+OUTPUT_DIRS = {'build','dist','target'}
 
 
 def check_profile(profile):
@@ -52,7 +54,7 @@ def digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
-def parts(path, reveal=False):
+def parts(path, reveal=False, named_file=False):
     if not isinstance(path,str) or len(path)>4096 or '\x00' in path or '\\' in path or path.startswith('/'):
         raise HTTPException(400,'Invalid relative path')
     decoded = path
@@ -64,7 +66,8 @@ def parts(path, reveal=False):
     if any(p in ('','.', '..') for p in pp):
         raise HTTPException(400,'Invalid relative path')
     low = [p.lower() for p in pp]
-    if any(p in DENIED or p.startswith('.env') or p.startswith('state.db-') or p.endswith(('.pem','.key','.p12','.pfx')) or 'credential' in p or p.startswith('auth.') for p in low):
+    denied = DENIED - OUTPUT_DIRS if named_file and Path(path).suffix.lower() in ARTIFACT_SUFFIXES else DENIED
+    if any(p in denied or p.startswith('.env') or p.startswith('state.db-') or p.endswith(('.pem','.key','.p12','.pfx')) or 'credential' in p or p.startswith('auth.') for p in low):
         raise HTTPException(403,'Sensitive path denied')
     if not reveal and any(low[i:i+2] in (['outputs','private'],['evidence','private']) for i in range(len(low))):
         raise HTTPException(403,'Explicit private reveal required')
@@ -311,8 +314,8 @@ def workspace(profile,wid,generation=False):
     raise HTTPException(404,'Workspace not found')
 
 
-def open_beneath(root,path,reveal=False,directory=False):
-    pp=parts(path,reveal)
+def open_beneath(root,path,reveal=False,directory=False,named_file=False):
+    pp=parts(path,reveal,named_file)
     if not pp and not directory: raise HTTPException(400,'File path required')
     fd=open_absolute_directory(root)
     try:
@@ -333,7 +336,7 @@ def file_open(profile,wid,path,reveal=False,generation=False):
     root=workspace(profile,wid,generation)
     if not suffix_allowed({'artifact_only':artifact_only_root(root)},path): raise HTTPException(403,'Artifact type required')
     try:
-        return open_beneath(root,path,reveal)
+        return open_beneath(root,path,reveal,named_file=True)
     except FileNotFoundError: raise HTTPException(404,'File not found') from None
     except OSError: raise HTTPException(403,'File access denied') from None
 
