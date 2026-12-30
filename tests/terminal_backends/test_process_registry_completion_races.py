@@ -607,3 +607,83 @@ def test_capacity_pruning_keeps_a_session_whose_scope_stop_is_pending(monkeypatc
 
     assert session.id in registry._finished
     assert "proc_newer_0" not in registry._finished  # the oldest prunable one goes instead
+
+
+def _finish_paused_while_filing(registry, session, monkeypatch, tmp_path):
+    """Finish *session* and stop inside the receipt write; returns (finisher, release)."""
+    from terminal_backends import process_registry_results as results
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr(module, '_checkpoint_path', lambda: tmp_path / 'processes.json')
+    filing, release = threading.Event(), threading.Event()
+    save = results.save_completed_record
+
+    def slow_save(record):
+        filing.set()
+        assert release.wait(10)
+        return save(record)
+
+    monkeypatch.setattr(results, 'save_completed_record', slow_save)
+    finisher = threading.Thread(target=registry._finish_exited, args=(session, 0))
+    finisher.start()
+    assert filing.wait(10)
+    return finisher, release
+
+
+def test_a_slow_receipt_write_does_not_block_lookups_of_other_processes(tmp_path, monkeypatch):
+    """The gateway looks processes up on its event loop: one process's disk write must not stop every chat."""
+    registry = ProcessRegistry()
+    done, other = _session('proc_done'), _session('proc_other')
+    registry._running.update({done.id: done, other.id: other})
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    found, answered = [], threading.Event()
+
+    def look_up():
+        found.append(registry.get(other.id))
+        answered.set()
+
+    reader = threading.Thread(target=look_up)
+    reader.start()
+    try:
+        assert answered.wait(2), 'a lookup waited for another process to be filed'
+        assert not done._completion_event.is_set(), 'waiters were released before the result was durable'
+    finally:
+        release.set()
+        finisher.join(10)
+        reader.join(10)
+    assert found == [other]
+    assert done._completion_event.is_set()
+
+
+def test_a_checkpoint_written_while_a_result_is_filed_keeps_the_process(tmp_path, monkeypatch):
+    """A crash before the receipt lands must leave the next boot something to recover."""
+    import json
+    registry = ProcessRegistry()
+    done = _session('proc_filing', pid=4242)
+    registry._running[done.id] = done
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    writer = threading.Thread(target=registry._write_checkpoint)
+    writer.start()
+    try:
+        writer.join(2)
+        assert not writer.is_alive()
+        assert [e['session_id'] for e in json.loads((tmp_path / 'processes.json').read_text())] == ['proc_filing']
+    finally:
+        release.set()
+        finisher.join(10)
+        writer.join(10)
+    assert json.loads((tmp_path / 'processes.json').read_text()) == []
+
+
+def test_a_notice_armed_while_the_result_is_filed_is_queued_once(tmp_path, monkeypatch):
+    registry = ProcessRegistry()
+    done = _session('proc_late_arm')
+    registry._running[done.id] = done
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    armer = threading.Thread(target=registry.arm_completion_notice, args=(done,))
+    armer.start()
+    time.sleep(0.2)
+    release.set()
+    finisher.join(10)
+    armer.join(10)
+    assert not finisher.is_alive() and not armer.is_alive()
+    assert registry.completion_queue.qsize() == 1

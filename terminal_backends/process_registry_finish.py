@@ -34,19 +34,28 @@ class ProcessFinishMixin:
         with owner_home_scope(session) as owned:  # before the lock: binding a profile reads its config
             with self._lock:
                 was_running = session.id in self._running
+                # Whoever arms a notice after the claim publishes it (``arm_completion_notice``), so the owner
+                # publishes only one armed before it.
+                armed = session.notify_on_complete
                 if was_running:
-                    session._finish_claimed = True
+                    session._finish_claimed = session._filing_result = True
                     session.exited_at = time.time()
-                    # Attempt durability before exposing finality. Storage failures keep
-                    # a checkpoint snapshot but must not wedge a finite parent's wait.
-                    if owned:
-                        retain_completed_result(session)
-                    else:
-                        self._keep_result_for_next_boot(session)
                     self._running.pop(session.id)
                     if session.expires_at:
                         self._expiry_changed.notify()
                 self._finished[session.id] = session
+            if was_running:
+                # Attempt durability before the notice and the waiters' release, but never under the registry
+                # lock: this writes the launch store and the receipt, and the gateway's event loop takes that
+                # lock for every process lookup. Until it is filed the checkpoint keeps the entry. Storage
+                # failures keep a checkpoint snapshot but must not wedge a finite parent's wait.
+                try:
+                    if owned:
+                        retain_completed_result(session)
+                    else:
+                        self._keep_result_for_next_boot(session)
+                finally:
+                    session._filing_result = False
             self._release_job_group(session)
             if session._adoption_sentinel:
                 with suppress(OSError):
@@ -61,7 +70,7 @@ class ProcessFinishMixin:
             # that was just killed. poll()/wait()/read_log() serve from the
             # buffered ``output_buffer``, never from the pipe.
             try:
-                self._publish_finished(session, was_running)
+                self._publish_finished(session, was_running and armed)
             finally:
                 # The owner releases waiters only after its notice is queued (or its publish
                 # failed, so a waiter never parks forever). A duplicate leaves the event to it.
@@ -77,12 +86,12 @@ class ProcessFinishMixin:
         logger.warning("Completed process %s has no durable result (%s)", session.id, OWNER_UNAVAILABLE)
         finish_process_launch(session)
 
-    def _publish_finished(self, session, was_running: bool) -> None:
+    def _publish_finished(self, session, announce: bool) -> None:
         self._release_finished_handles(session)
         if not session.sandbox_key:
             self._write_checkpoint()
         # An awaited exit has one consumer, the gateway: its watcher delivers it, and its sweep an orphaned receipt.
-        if was_running and session.notify_on_complete and not session.awaited:
+        if announce and session.notify_on_complete and not session.awaited:
             event = completion_event(session)
             event.update(producer_fields(session.sandbox_key))
             if session.sandbox_key:

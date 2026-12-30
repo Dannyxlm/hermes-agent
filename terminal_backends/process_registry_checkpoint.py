@@ -49,10 +49,11 @@ class ProcessCheckpointMixin:
         try:
             with self._lock:
                 entries = []
-                for s in self._running.values():
+                filing = [s for s in self._finished.values() if s._filing_result and not s._result_persistence_error]
+                for s in (*(r for r in self._running.values() if not r.exited), *filing):
                     # A hosted agent's process is not this host's to persist: its record (command,
                     # cwd, owner) stays in memory, whoever triggers the write (scoped or not).
-                    if s.exited or s.sandbox_key:
+                    if s.sandbox_key:
                         continue
                     # Backfill the start time so recovery can detect PID recycling
                     # even for sessions spawned before this field existed.
