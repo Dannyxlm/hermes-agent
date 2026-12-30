@@ -442,6 +442,35 @@ class TestApprovalGatedPathsStayInsideSafeRoot:
         assert not (container / "a.txt").exists()
         assert {p: p.read_text() for p in before} == before
 
+    @pytest.mark.parametrize("live", ["elsewhere", "container"])
+    @pytest.mark.parametrize("call", [
+        {"name": "write_file", "path": "~nosuchuser9zz/new.txt", "content": "x"},
+        {"name": "patch", "path": "~nosuchuser9zz/old.txt", "old_string": "old", "new_string": "new"},
+        {"name": "patch", "patch": "*** Begin Patch\n*** Add File: ~nosuchuser9zz/new.txt\n+x\n*** End Patch"},
+        {"name": "write_file", "path": "~no such user/new.txt", "content": "x"},
+    ])
+    def test_ssh_name_without_an_account_is_judged_where_the_remote_shell_opens_it(self, tmp_path, monkeypatch, call, live):
+        # ``~name`` with no such account is an ordinary name in the remote shell's directory.
+        from tools.builtin.files import tool as file_tools
+
+        container = self._mounted_file_ops(tmp_path, monkeypatch)
+        monkeypatch.setenv("TERMINAL_ENV", "ssh")
+        env = file_tools._get_file_ops().env
+        monkeypatch.setattr(type(env), "uses_host_filesystem", False, raising=False)
+        monkeypatch.chdir(container)
+        folder = tmp_path / live / ("~no such user" if "no such" in call.get("path", "") else "~nosuchuser9zz")
+        folder.mkdir(parents=True)
+        (folder / "old.txt").write_text("old\n")
+        env.cwd = str(folder.parent)
+        args = dict(call)
+        tool = getattr(file_tools, args.pop("name") + "_tool")
+        result = json.loads(tool(**args))
+        unchanged = {f.name: f.read_text() for f in folder.iterdir()} == {"old.txt": "old\n"}
+        if live == "container":
+            assert not result.get("error") and not unchanged, result
+        else:
+            assert "HERMES_WRITE_SAFE_ROOT" in result.get("error", "") and unchanged, result
+
     def test_local_write_outside_the_safe_root_is_refused_before_the_stale_read_check(
             self, tmp_path, monkeypatch):
         # Asking the agent to read a file it can never overwrite sends it through a useless retry.

@@ -1681,8 +1681,9 @@ class ShellFileOperations(FileOperations):
         """``path`` as a write guard must judge it: the file a command on this backend opens. A relative
         name is opened in the shell's live directory, never in this process's."""
         path, cwd = self._expand_path(path), self.shell.cwd
-        if not path or path.startswith(("/", "~")) or not cwd.startswith(("/", "~")):
-            return path  # ``~`` is ``_expand_path``'s to resolve; a drive cwd has its own absolute forms
+        # A ``~`` left here names no account on this backend, so it is a relative name too.
+        if not path or path.startswith("/") or not cwd.startswith(("/", "~")):
+            return path  # a drive cwd has its own absolute forms
         return self._expand_path(posixpath.join(cwd, path))
 
     def write_denied(self, path: str) -> Optional[str]:
