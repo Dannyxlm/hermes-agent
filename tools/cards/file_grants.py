@@ -3,8 +3,8 @@
 ``show_card`` accepts a file this server can read (``validate.server_file_problem``: ``read_file``'s two
 guards, a regular file, no secret-bearing name). The app then fetches it through the profile's authenticated
 media route (``plugins/cloudseed_mobile`` ``workspace-files/download?media_path=``), which on its own serves
-only Hermes's media roots (``images``, ``screenshots``, ``cache`` …) and media in a workspace the profile can
-browse. A card showing any other file therefore passed validation and drew an error tile on the phone.
+only Hermes's media roots (``images``, ``screenshots``, ``cache`` …). A card showing a workspace file therefore
+passed validation and drew an error tile on the phone.
 
 Accepting a card now records one grant per file it references, so *accepted* means *fetchable* without opening
 a workspace, a home directory or any other root to the route: only the exact resolved files a card showed, each
