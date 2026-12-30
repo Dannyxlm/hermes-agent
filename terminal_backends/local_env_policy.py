@@ -90,6 +90,8 @@ _STATIC_PROVIDER_ENV_BLOCKLIST = DEPLOYMENT_STAMP_ENV | frozenset({
     # them, and no OPTIONAL_ENV_VARS row declares them any more.
     "BRV_API_KEY", "RETAINDB_API_KEY", "RETAINDB_BASE_URL",
     "HINDSIGHT_LLM_API_KEY",
+    # 1Password service-account key alias present in gateway / dotenv environments.
+    "ONE_PASSWORD_KEY",
 })
 
 
@@ -781,11 +783,16 @@ _ALWAYS_STRIP_KEYS: frozenset[str] = frozenset({
     "HERMES_PROXY_TOKEN",
     # Remote-compute / infrastructure secrets
     "MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET", "DAYTONA_API_KEY",
+    # 1Password vault credential alias (Tier 1 alongside OP_SERVICE_ACCOUNT_TOKEN).
+    "ONE_PASSWORD_KEY",
 }) | _ADAPTER_SECRET_ENV | _left_core_env(secrets_only=True) | _secret_source_bootstrap_env() | DEPLOYMENT_STAMP_ENV
 # ^ every declared adapter secret, every secret source's bootstrap token and every deployment stamp is Tier 1
 _ALWAYS_STRIP_FOLDED: frozenset[str] = frozenset(k.upper() for k in _ALWAYS_STRIP_KEYS)
 
 
 def _is_always_strip(key: str) -> bool:
-    """Tier 1 by name: :data:`_ALWAYS_STRIP_FOLDED` plus 1Password's :func:`_is_op_vault_auth` names."""
-    return key.upper() in _ALWAYS_STRIP_FOLDED or _is_op_vault_auth(key)
+    """Tier 1 by name: :data:`_ALWAYS_STRIP_FOLDED` (including numbered rotation siblings
+    ``<KEY>_2``, ...) plus 1Password's :func:`_is_op_vault_auth` names."""
+    upper = key.upper()
+    base = _NUMBERED_SIBLING_RE.sub("", upper)
+    return upper in _ALWAYS_STRIP_FOLDED or base in _ALWAYS_STRIP_FOLDED or _is_op_vault_auth(key)
