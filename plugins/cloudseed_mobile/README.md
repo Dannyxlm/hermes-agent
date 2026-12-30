@@ -446,7 +446,8 @@ One shared case-insensitive policy covers index references, listing/search and a
 byte routes: `.ssh`, credentials, `.env*`, auth stores, config/service-secret trees,
 session/state/project DBs, other-profile homes, native managed-file credential
 basenames and token/pairing subtrees are denied. Dependency/build/cache trees are
-excluded. Sensitive credentials remain denied even with `reveal=1`. Profile-store
+excluded, except that a file of an artifact type (`ARTIFACT_SUFFIXES`: pictures, video, audio, documents)
+under `build`, `dist` or `target` opens when named exactly; those folders still never list or search. Sensitive credentials remain denied even with `reveal=1`. Profile-store
 symlinks are denied. `outputs/private` / `evidence/private` are excluded from
 aggregate/search/list/reads unless explicitly revealed with `reveal=1`. No file
 body, thumbnail or background remote-media download is performed during search.
