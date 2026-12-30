@@ -608,3 +608,186 @@ def test_skills_list_describes_a_plugin_skill_from_its_file(tmp_path, monkeypatc
         assert [s["description"] for s in json.loads(skills_list())["skills"] if s["name"] == "demo:s"] == [expected]
     finally:
         plugins_mod._reset_plugin_managers_for_tests()
+
+
+class TestPluginSkillContainmentAndDisabledPathDisclosure:
+    """Plugin skill lexical + resolved root containment and scoped disabled-skill path disclosure."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, tmp_path, monkeypatch):
+        from hermes_cli import plugins as plugins_mod
+        from hermes_cli.plugins import PluginManager
+        import hermes_constants
+
+        self.pm = PluginManager()
+        monkeypatch.setattr(plugins_mod, "_plugin_manager", self.pm)
+        monkeypatch.setattr(plugins_mod, "discover_plugins", lambda *a, **kw: None)
+        monkeypatch.delenv("HERMES_DESKTOP", raising=False)
+        monkeypatch.delenv("HERMES_DESKTOP_MANAGED", raising=False)
+        monkeypatch.delenv("TERMINAL_ENV", raising=False)
+        monkeypatch.setattr(hermes_constants, "_default_hermes_root_memo", None)
+        yield
+        monkeypatch.setattr(hermes_constants, "_default_hermes_root_memo", None)
+
+    def _setup_env(
+        self, tmp_path, monkeypatch, *, profile="default", install_mode="managed-immutable", disabled=(),
+    ):
+        import hermes_constants
+
+        release_root = tmp_path / "release-root"
+        release_root.mkdir(parents=True, exist_ok=True)
+        if install_mode is not None:
+            (release_root / ".hermes-release.json").write_text(
+                json.dumps({"install_mode": install_mode}), encoding="utf-8",
+            )
+        monkeypatch.setattr("hermes_cli._startup_fast.project_root_str", lambda: str(release_root))
+
+        hermes_root = tmp_path / "hermes-root"
+        hermes_root.mkdir(parents=True, exist_ok=True)
+        (hermes_root / "config.yaml").write_text("{}\n", encoding="utf-8")
+        home = hermes_root if profile == "default" else hermes_root / "profiles" / profile
+        (home / "skills").mkdir(parents=True, exist_ok=True)
+        cfg = {"skills": {"disabled": list(disabled)}} if disabled else {}
+        (home / "config.yaml").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setattr(hermes_constants, "_default_hermes_root_memo", None)
+        return home
+
+    def _register_loaded_plugin_skill(self, plugin_root, *, plugin="demo", name="guide", skill_md=None, body="BODY"):
+        from hermes_cli.plugins import LoadedPlugin, PluginManifest
+
+        plugin_root.mkdir(parents=True, exist_ok=True)
+        if skill_md is None:
+            skill_md = plugin_root / "skills" / name / "SKILL.md"
+            skill_md.parent.mkdir(parents=True, exist_ok=True)
+            skill_md.write_text(f"---\nname: {name}\ndescription: desc\n---\n{body}\n", encoding="utf-8")
+        manifest = PluginManifest(name=plugin, key=plugin, version="1.0.0", source="user", path=str(plugin_root))
+        self.pm._plugins[plugin] = LoadedPlugin(manifest=manifest, enabled=True)
+        self.pm._plugin_skills[f"{plugin}:{name}"] = {
+            "path": skill_md, "plugin": plugin, "plugin_key": plugin, "plugin_name": plugin,
+            "bare_name": name, "description": "desc",
+        }
+        return skill_md
+
+    @pytest.mark.parametrize("profile", ["default", "matisse", "vox"])
+    def test_disabled_plugin_skill_discloses_path_when_within_plugin_root(self, tmp_path, monkeypatch, profile):
+        from tools.skills_tool import skill_view
+
+        home = self._setup_env(tmp_path, monkeypatch, profile=profile, disabled=["demo:guide"])
+        skill_md = self._register_loaded_plugin_skill(home / "plugins" / "demo", body="PLUGIN SECRET")
+
+        result = json.loads(skill_view("demo:guide", preprocess=False))
+
+        assert result["success"] is False
+        assert "disabled" in result["error"].lower()
+        assert result.get("path") == str(skill_md)
+        assert "content" not in result
+        assert "PLUGIN SECRET" not in json.dumps(result)
+
+    @pytest.mark.parametrize("profile, install_mode, extra_env", [
+        ("saige", "managed-immutable", {}),
+        ("qa-dummy", "managed-immutable", {}),
+        ("default", None, {}),
+        ("default", "managed-publication", {}),
+        ("default", "managed-immutable", {"HERMES_DESKTOP": "1"}),
+        ("default", "managed-immutable", {"TERMINAL_ENV": "docker"}),
+    ])
+    def test_disabled_plugin_skill_omits_path_for_excluded_or_non_local_contexts(
+        self, tmp_path, monkeypatch, profile, install_mode, extra_env,
+    ):
+        from tools.skills_tool import skill_view
+
+        home = self._setup_env(
+            tmp_path, monkeypatch, profile=profile, install_mode=install_mode, disabled=["demo:guide"],
+        )
+        for k, v in extra_env.items():
+            monkeypatch.setenv(k, v)
+        self._register_loaded_plugin_skill(home / "plugins" / "demo", body="PLUGIN SECRET")
+
+        result = json.loads(skill_view("demo:guide", preprocess=False))
+
+        assert result["success"] is False
+        assert "disabled" in result["error"].lower()
+        assert "path" not in result
+        assert "content" not in result
+
+    @pytest.mark.parametrize("disabled", [False, True])
+    @pytest.mark.parametrize("escape_kind", ["symlink_dir", "symlink_file", "archive_dir", "archive_symlink"])
+    def test_plugin_skill_escaping_root_or_in_excluded_dir_rejected(
+        self, tmp_path, monkeypatch, disabled, escape_kind,
+    ):
+        from tools.skills_tool import skill_view
+
+        home = self._setup_env(
+            tmp_path, monkeypatch, profile="default", disabled=["demo:escape"] if disabled else [],
+        )
+        plugin_root = home / "plugins" / "demo"
+        plugin_root.mkdir(parents=True, exist_ok=True)
+        outside = tmp_path / "outside-plugin" / "secret"
+        outside.mkdir(parents=True)
+        (outside / "SKILL.md").write_text("---\nname: escape\n---\nESCAPED_PLUGIN_SECRET\n", encoding="utf-8")
+        archived = plugin_root / ".archive" / "20261229" / "escape"
+        archived.mkdir(parents=True)
+        (archived / "SKILL.md").write_text("---\nname: escape\n---\nARCHIVED_PLUGIN_SECRET\n", encoding="utf-8")
+
+        try:
+            if escape_kind == "symlink_dir":
+                link = plugin_root / "skills" / "escape"
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(outside, target_is_directory=True)
+                skill_md = link / "SKILL.md"
+            elif escape_kind == "symlink_file":
+                sdir = plugin_root / "skills" / "escape"
+                sdir.mkdir(parents=True, exist_ok=True)
+                skill_md = sdir / "SKILL.md"
+                skill_md.symlink_to(outside / "SKILL.md")
+            elif escape_kind == "archive_dir":
+                skill_md = archived / "SKILL.md"
+            elif escape_kind == "archive_symlink":
+                link = plugin_root / "skills" / "escape"
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(archived, target_is_directory=True)
+                skill_md = link / "SKILL.md"
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+        self._register_loaded_plugin_skill(plugin_root, name="escape", skill_md=skill_md)
+
+        result = json.loads(skill_view("demo:escape", preprocess=False))
+
+        assert result["success"] is False
+        assert "content" not in result
+        assert "path" not in result
+        serialized = json.dumps(result)
+        assert "ESCAPED_PLUGIN_SECRET" not in serialized
+        assert "ARCHIVED_PLUGIN_SECRET" not in serialized
+
+    def test_disabled_plugin_skill_without_loaded_owner_omits_path(self, tmp_path, monkeypatch):
+        from tools.skills_tool import skill_view
+
+        home = self._setup_env(tmp_path, monkeypatch, profile="default", disabled=["ghost:guide"])
+        skill_md = home / "plugins" / "ghost" / "skills" / "guide" / "SKILL.md"
+        skill_md.parent.mkdir(parents=True)
+        skill_md.write_text("---\nname: guide\n---\nGHOST SECRET\n", encoding="utf-8")
+        self.pm._plugin_skills["ghost:guide"] = {
+            "path": skill_md, "plugin": "ghost", "bare_name": "guide", "description": "",
+        }
+
+        result = json.loads(skill_view("ghost:guide", preprocess=False))
+
+        assert result["success"] is False
+        assert "disabled" in result["error"].lower()
+        assert "path" not in result
+        assert "content" not in result
+
+    def test_entrypoint_style_plugin_under_site_packages_still_serves(self, tmp_path, monkeypatch):
+        from tools.skills_tool import skill_view
+
+        self._setup_env(tmp_path, monkeypatch, profile="default")
+        plugin_root = tmp_path / ".venv" / "lib" / "python3.12" / "site-packages" / "demo_pkg"
+        self._register_loaded_plugin_skill(plugin_root, plugin="demo_pkg", name="guide", body="PACKAGED OK")
+
+        result = json.loads(skill_view("demo_pkg:guide", preprocess=False))
+
+        assert result["success"] is True
+        assert "PACKAGED OK" in result["content"]

@@ -158,6 +158,101 @@ def _preprocess_skill(content: str, skill_dir, session_id, debug_msg: str, *args
         return content
 
 
+def _owning_plugin_root(pm, qualified_name: str, namespace: str, skill_md: Path) -> tuple[Path | None, bool]:
+    """Return ``(plugin_root, has_loaded_owner)`` for *qualified_name*."""
+    entry = pm._plugin_skills.get(qualified_name) or {}
+    owner_keys = [
+        v for v in (entry.get("plugin_key"), entry.get("plugin_name"), entry.get("plugin"), namespace)
+        if isinstance(v, str) and v
+    ]
+    loaded = None
+    for key in owner_keys:
+        if (cand := pm._plugins.get(key)) is not None:
+            loaded = cand
+            break
+    if loaded is None and owner_keys:
+        owner_set = set(owner_keys)
+        for cand in pm._plugins.values():
+            manifest = getattr(cand, "manifest", None)
+            if manifest is None:
+                continue
+            if manifest.name in owner_set or (manifest.key and manifest.key in owner_set):
+                loaded = cand
+                break
+    if loaded is not None:
+        manifest = getattr(loaded, "manifest", None)
+        if manifest is not None and manifest.path and manifest.source != "entrypoint":
+            return Path(manifest.path), True
+        module = getattr(loaded, "module", None)
+        module_file = getattr(module, "__file__", None)
+        if module_file:
+            return Path(module_file).parent, True
+        return None, True
+    with suppress(Exception):
+        from hermes_cli._startup_fast import project_root_str
+        from plugins.memory import _get_active_memory_provider, _get_user_plugins_dir
+        if namespace == _get_active_memory_provider():
+            candidates = [_get_user_plugins_dir() / namespace, Path(project_root_str()) / "plugins" / "memory" / namespace]
+            abs_md = Path(os.path.abspath(skill_md))
+            for cand_dir in candidates:
+                if cand_dir.is_dir() and abs_md.is_relative_to(Path(os.path.abspath(cand_dir))):
+                    return cand_dir, True
+    return None, False
+
+
+def _validate_plugin_skill_path(
+    pm, qualified_name: str, namespace: str, skill_md: Path,
+) -> tuple[bool, bool]:
+    """Validate lexical + resolved containment of a plugin skill against its owning plugin root
+    and excluded skill directories. Returns ``(allowed, strict_owned_root)``."""
+    from agent.skill_utils import EXCLUDED_SKILL_DIRS, is_excluded_skill_path
+    from tools import skills_tool as _st
+    from utils.path_safety import validate_within_dir
+
+    try:
+        resolved_md = skill_md.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False, False
+    if any(part in {".archive", ".curator_backups"} for part in (*skill_md.parts, *resolved_md.parts)):
+        return False, False
+
+    plugin_root, _has_loaded_owner = _owning_plugin_root(pm, qualified_name, namespace, skill_md)
+    if plugin_root is not None:
+        try:
+            resolved_root = plugin_root.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return False, False
+        abs_md = Path(os.path.abspath(skill_md))
+        abs_root = Path(os.path.abspath(plugin_root))
+        lexical_rel: Path | None = None
+        for candidate_root in (abs_root, resolved_root):
+            with suppress(ValueError):
+                lexical_rel = abs_md.relative_to(candidate_root)
+                break
+        if lexical_rel is None:
+            return False, False
+        if (any(part in EXCLUDED_SKILL_DIRS for part in lexical_rel.parts)
+                or is_excluded_skill_path(lexical_rel, root=plugin_root)):
+            return False, False
+        try:
+            resolved_rel = resolved_md.relative_to(resolved_root)
+        except ValueError:
+            return False, False
+        if (any(part in EXCLUDED_SKILL_DIRS for part in resolved_rel.parts)
+                or is_excluded_skill_path(resolved_rel, root=resolved_root)):
+            return False, False
+        return True, True
+
+    if (any(part in EXCLUDED_SKILL_DIRS for part in (*skill_md.parts, *resolved_md.parts))
+            or is_excluded_skill_path(skill_md)):
+        return False, False
+    if validate_within_dir(skill_md, skill_md.parent) is not None:
+        return False, False
+    if _st._is_unmounted_sibling_profile_path(resolved_md, _st._skills_dir()):
+        return False, False
+    return True, False
+
+
 def _serve_plugin_skill(
     skill_md: Path, namespace: str, bare: str, file_path: str | None = None, *,
     preprocess: bool = True, session_id: str | None = None) -> str:
@@ -166,15 +261,24 @@ def _serve_plugin_skill(
     from hermes_cli.plugins_content import plugin_skill_owners
     from tools import skills_tool as _st
     qualified_name = f"{namespace}:{bare}"
-    if disabled := sorted(plugin_skill_owners(get_plugin_manager(), qualified_name) & _get_disabled_plugins()):
+    pm = get_plugin_manager()
+    if disabled := sorted(plugin_skill_owners(pm, qualified_name) & _get_disabled_plugins()):
         return _fail(f"Plugin '{disabled[0]}' is disabled. Re-enable with: hermes plugins enable {disabled[0]}")
+    allowed, strict_owned_root = _validate_plugin_skill_path(pm, qualified_name, namespace, skill_md)
+    if not allowed:
+        return _fail(f"Skill '{qualified_name}' is outside its plugin root or in an excluded directory.")
     try:
         content = _read_skill_text(skill_md)
     except Exception as e:
         return _fail(f"Failed to read skill '{qualified_name}': {e}")
     parsed_frontmatter = _safe_frontmatter(content=content)
     if _st._is_skill_disabled(qualified_name):
-        return _fail(f"Skill '{qualified_name}' is disabled.")
+        extra = (
+            {"path": str(skill_md)}
+            if strict_owned_root and _st._disabled_skill_path_disclosure_allowed()
+            else {}
+        )
+        return _fail(f"Skill '{qualified_name}' is disabled.", **extra)
     if not _st.skill_matches_platform(parsed_frontmatter):
         return _fail(f"Skill '{qualified_name}' is not supported on this platform.",
                      readiness_status=SkillReadinessStatus.UNSUPPORTED.value)

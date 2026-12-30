@@ -573,6 +573,8 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, skip_disabled,
         else None
     )
     category_roots = _category_search_dirs()
+    active_skills_dir = _skills_dir()
+    resolved_roots = _resolved_active_roots([d for _t, d in roots])
     scanned = []
     for idx, (tier, scan_dir) in enumerate(roots):  # project dirs go through the quarantine chokepoint
         root_sig = root_sigs[idx] if (root_sigs is not None and tier != tier_project) else None
@@ -588,6 +590,9 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, skip_disabled,
             for skill_md in _iter(scan_dir):
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
+                with suppress(OSError, RuntimeError):
+                    if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.resolve(strict=True).parts):
+                        continue
                 found += 1
                 try:
                     frontmatter, description = _memo_parse(
@@ -624,6 +629,8 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, skip_disabled,
                 for stale_key in root_keys[:-512]:
                     _SKILLS_CACHE.pop(stale_key, None)
         for skill_md, frontmatter, name, description in rows:
+            if not _is_allowed_skill_candidate(skill_md, scan_dir, resolved_roots, active_skills_dir):
+                continue
             scanned.append({
                 "name": name,
                 "description": description,
@@ -842,6 +849,208 @@ def _iter_legacy_flat_md(search_root: Path, filename: str):
             stack.append(entry.path)
 
 
+_MANAGED_DISABLED_SKILL_PATH_PROFILES: frozenset[str] = frozenset({
+    "default", "matisse", "atlas", "iris", "nuru", "vox",
+})
+
+
+def _is_managed_immutable_deployment() -> bool:
+    """True only on a managed-immutable release (never Desktop or unmanaged/source installs)."""
+    from utils import env_var_enabled
+    if env_var_enabled("HERMES_DESKTOP") or env_var_enabled("HERMES_DESKTOP_MANAGED"):
+        return False
+    try:
+        from hermes_cli._startup_fast import project_root_str
+        from pm.environments import managed_immutable
+        return bool(managed_immutable(Path(project_root_str())))
+    except Exception:
+        return False
+
+
+def _effective_terminal_backend() -> str:
+    """Resolve the active terminal backend name without mutating state."""
+    from terminal_backends.terminal_scope import get_terminal_scope, terminal_env
+    if get_terminal_scope() is not None:
+        return str(terminal_env("TERMINAL_ENV", "local")).strip().lower() or "local"
+    with suppress(Exception):
+        from hermes_cli.managed_scope import pinned_terminal_backend
+        if pinned := pinned_terminal_backend():
+            return pinned.strip().lower()
+    raw_env = os.environ.get("TERMINAL_ENV")
+    if raw_env is not None and raw_env.strip():
+        return raw_env.strip().lower()
+    with suppress(Exception):
+        from hermes_cli.config import load_config_readonly
+        terminal_cfg = (load_config_readonly() or {}).get("terminal")
+        if isinstance(terminal_cfg, dict):
+            backend = terminal_cfg.get("backend")
+            if isinstance(backend, str) and backend.strip():
+                return backend.strip().lower()
+    return "local"
+
+
+def _is_local_non_hosted_backend() -> bool:
+    """True only on a local, non-hosted backend (fail closed)."""
+    try:
+        from terminal_backends.hosted_scope import hosted_scope
+        if hosted_scope() is not None:
+            return False
+    except Exception:
+        return False
+    try:
+        from tools.context import host_feature_enabled
+        if not host_feature_enabled("skills"):
+            return False
+    except Exception:
+        return False
+    try:
+        from hermes_cli.profiles_run_elsewhere import home_runs_elsewhere
+        if home_runs_elsewhere(get_hermes_home()):
+            return False
+    except Exception:
+        return False
+    try:
+        backend = _effective_terminal_backend()
+    except Exception:
+        return False
+    return backend == "local" and not _is_remote_env_backend(backend)
+
+
+def _is_managed_approved_profile() -> bool:
+    """True on a managed-immutable fleet deployment whose active profile is allowlisted."""
+    if not _is_managed_immutable_deployment():
+        return False
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        profile = (get_active_profile_name() or "").strip()
+    except Exception:
+        return False
+    return profile in _MANAGED_DISABLED_SKILL_PATH_PROFILES
+
+
+def _disabled_skill_path_disclosure_allowed() -> bool:
+    """True when disabled-skill refusal responses may include the on-disk SKILL.md path."""
+    return _is_local_non_hosted_backend() and _is_managed_approved_profile()
+
+
+def _is_unmounted_sibling_profile_path(resolved_md: Path, active_skills_dir: Path) -> bool:
+    """True when *resolved_md* (already outside configured active roots) lies inside a sibling
+    ``profiles/<other>`` home rather than the caller's own profile home."""
+    from hermes_constants import get_default_hermes_root, named_profile_home
+
+    own_homes: set[Path] = set()
+    profiles_roots: set[Path] = set()
+    for raw_home in (active_skills_dir.parent, get_hermes_home()):
+        with suppress(OSError, RuntimeError):
+            resolved_home = raw_home.resolve()
+            own_homes.add(resolved_home)
+            if resolved_home.parent.name == "profiles":
+                profiles_roots.add(resolved_home.parent)
+            else:
+                profiles_roots.add(resolved_home / "profiles")
+    with suppress(OSError, RuntimeError):
+        profiles_roots.add(get_default_hermes_root().resolve() / "profiles")
+
+    for profiles_root in profiles_roots:
+        with suppress(ValueError):
+            rel = resolved_md.relative_to(profiles_root)
+            if rel.parts and (profiles_root / rel.parts[0]) not in own_homes:
+                return True
+    with suppress(OSError, RuntimeError):
+        named = named_profile_home(resolved_md)
+        if named is not None and named.resolve() not in own_homes:
+            return True
+    return False
+
+
+def _resolved_active_roots(all_dirs) -> list[Path]:
+    resolved: list[Path] = []
+    for d in all_dirs:
+        with suppress(OSError, RuntimeError):
+            resolved.append(Path(d).resolve(strict=True))
+    return resolved
+
+
+def _is_allowed_skill_candidate(
+    skill_md: Path, search_root: Path, resolved_roots: list[Path], active_skills_dir: Path,
+) -> bool:
+    """Reject excluded paths (lexical and resolved), symlinks escaping into excluded dirs or
+    unmounted sibling profiles, and — on managed-immutable deployments — any symlink escaping
+    outside the profile's configured active roots."""
+    try:
+        lexical_rel = skill_md.relative_to(search_root)
+    except ValueError:
+        return False
+    if _skill_utils.is_excluded_skill_path(lexical_rel, root=search_root):
+        return False
+    if any(part in _EXCLUDED_SKILL_DIRS for part in lexical_rel.parts):
+        return False
+    try:
+        resolved_md = skill_md.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    if any(part in {".archive", ".curator_backups"} for part in resolved_md.parts):
+        return False
+    resolved_owner = _owning_search_dir(resolved_md, resolved_roots)
+    if resolved_owner is not None:
+        try:
+            resolved_rel = resolved_md.relative_to(resolved_owner)
+        except ValueError:
+            return False
+        if any(part in _EXCLUDED_SKILL_DIRS for part in resolved_rel.parts):
+            return False
+        return not _skill_utils.is_excluded_skill_path(resolved_rel, root=resolved_owner)
+    if any(part in _EXCLUDED_SKILL_DIRS for part in resolved_md.parts):
+        return False
+    if _is_unmounted_sibling_profile_path(resolved_md, active_skills_dir):
+        return False
+    if _is_managed_immutable_deployment():
+        return False
+    return True
+
+
+def _should_disclose_disabled_skill_path(
+    skill_md: Path, roots: list[tuple[int, Path]], active_skills_dir: Path,
+) -> bool:
+    """True only when a disabled local/external skill may disclose its exact on-disk SKILL.md path:
+    local non-hosted backend, managed-immutable approved fleet profile, and both lexical and
+    resolved SKILL.md strictly inside $HERMES_HOME/skills or configured skills.external_dirs
+    (excluding TIER_PROJECT, EXCLUDED_SKILL_DIRS, and unmounted sibling profiles)."""
+    if not _disabled_skill_path_disclosure_allowed():
+        return False
+    from agent.skill_utils import TIER_EXTERNAL, TIER_LOCAL
+    all_dirs = [d for _t, d in roots]
+    tier_of = {d: t for t, d in roots}
+    owner = _owning_search_dir(skill_md, all_dirs)
+    if owner is None or tier_of.get(owner) not in (TIER_LOCAL, TIER_EXTERNAL):
+        return False
+    try:
+        lexical_rel = skill_md.relative_to(owner)
+    except ValueError:
+        return False
+    if (_skill_utils.is_excluded_skill_path(lexical_rel, root=owner)
+            or any(part in _EXCLUDED_SKILL_DIRS for part in lexical_rel.parts)):
+        return False
+    try:
+        resolved_md = skill_md.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    if any(part in {".archive", ".curator_backups"} for part in resolved_md.parts):
+        return False
+    allowed_dirs = [d for tier, d in roots if tier in (TIER_LOCAL, TIER_EXTERNAL)]
+    resolved_allowed = _resolved_active_roots(allowed_dirs)
+    resolved_owner = _owning_search_dir(resolved_md, resolved_allowed)
+    if resolved_owner is None:
+        return False
+    try:
+        resolved_rel = resolved_md.relative_to(resolved_owner)
+    except ValueError:
+        return False
+    if any(part in _EXCLUDED_SKILL_DIRS for part in resolved_rel.parts):
+        return False
+    return not _skill_utils.is_excluded_skill_path(resolved_rel, root=resolved_owner)
+
+
 def _collect_skill_candidates(name, local_category_name, all_dirs):
     """ALL (skill_dir, skill_md) candidates across every dir and lookup strategy (direct path,
     recursive by dir / frontmatter name, legacy flat <name>.md), deduped by resolved path.
@@ -850,8 +1059,12 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
     from agent.skill_utils import iter_skill_index_files
     candidates: list[tuple[Optional[Path], Path]] = []
     seen_md: set = set()
+    active_skills_dir = _skills_dir()
+    resolved_roots = _resolved_active_roots(all_dirs)
 
-    def _record(sd: Optional[Path], smd: Path) -> None:
+    def _record(sd: Optional[Path], smd: Path, search_root: Path) -> None:
+        if not _is_allowed_skill_candidate(smd, search_root, resolved_roots, active_skills_dir):
+            return
         key = smd
         with suppress(Exception):
             key = smd.resolve()
@@ -862,10 +1075,10 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
     def _record_direct(direct_path: Path, search_root: Path) -> None:  # "mlops/axolotl" / "axolotl" or its flat .md sibling
         flat = direct_path.with_suffix(".md")
         if not _is_skill_support_path(direct_path) and direct_path.is_dir() and (direct_path / "SKILL.md").exists():
-            _record(direct_path, direct_path / "SKILL.md")
+            _record(direct_path, direct_path / "SKILL.md", search_root)
         elif (flat.exists() and not _is_skill_support_path(flat)
               and not _is_package_owned_markdown(flat, search_root)):
-            _record(None, flat)
+            _record(None, flat, search_root)
 
     for search_dir in all_dirs:
         for direct in filter(None, (name, local_category_name)):  # "p:x" with no plugin p → "p/x"
@@ -875,13 +1088,13 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
         for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
             if (found_skill_md.parent.name == name
                     or _declared_skill_name(found_skill_md, name) == name):
-                _record(found_skill_md.parent, found_skill_md)
+                _record(found_skill_md.parent, found_skill_md, search_dir)
         # Legacy flat <name>.md anywhere under the dir. Markdown owned by an ancestor
         # directory skill loads through file_path and must not shadow a real skill.
         for found_md in _iter_legacy_flat_md(search_dir, f"{name}.md"):
             if (found_md.name != "SKILL.md" and not _is_skill_support_path(found_md)
                     and not _is_package_owned_markdown(found_md, search_dir)):
-                _record(None, found_md)
+                _record(None, found_md, search_dir)
     return candidates
 
 
@@ -1104,7 +1317,11 @@ def skill_view(
         rel = _owned_relative(skill_dir, skill_md, all_dirs)
         if _is_skill_disabled(resolved_name, rel) and (_is_skill_disabled(resolved_name) or any(
                 e["path"] == skill_md and e["load_name"] == rel for e in _skill_catalog(skip_disabled=True, include_hidden=True))):
-            return _fail(f"Skill '{resolved_name}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk.")
+            extra = {"path": str(skill_md)} if _should_disclose_disabled_skill_path(skill_md, roots, active_skills_dir) else {}
+            return _fail(
+                f"Skill '{resolved_name}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk.",
+                **extra,
+            )
         if file_path and skill_dir:
             return _serve_skill_file(
                 skill_dir, file_path, name, list_available=True, mark_read=True,
