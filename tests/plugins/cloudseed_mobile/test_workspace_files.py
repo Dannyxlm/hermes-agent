@@ -45,6 +45,27 @@ def test_sensitive_and_traversal_denied(client, path):
         assert c.get(P+'/workspace-files/'+route, params={'profile':'default','workspace_id':wid,'path':path}).status_code in (400,403,404)
 
 
+def test_a_finished_file_in_a_build_folder_opens_by_name(client):
+    """A chat links a recording saved under ``build/``. Browsing still skips that folder, and secrets stay shut."""
+    c, home = client
+    root, wid = setup_root(c, home)
+    names = ['build/1-proof/recording.mp4', 'dist/report.pdf', 'target/chart.png']
+    refused = ['build/app.js', 'build/notes', 'build/secrets/x.png', 'build/node_modules/x.png', 'build/outputs/private/x.png',
+               '.git/x.png', '.venv/x.png']
+    for name in names + refused:
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(b'0123456789')
+    def get(route, path, **kwargs):
+        return c.get(P + '/workspace-files' + route, params={'profile': 'default', 'workspace_id': wid, 'path': path}, **kwargs)
+    for name in names:
+        assert get('/download', name).content == b'0123456789', name
+    assert get('/stream', names[0], headers={'Range': 'bytes=2-5'}).content == b'2345'
+    for name in refused:
+        assert get('/download', name).status_code == 403, name
+    assert [item['name'] for item in get('', '').json()['items']] == ['outputs']
+    assert get('', 'build').status_code == 403
+
+
 def test_metadata_private_symlink_nonregular_and_auth(client):
     c, home = client
     root, wid = setup_root(c, home)
