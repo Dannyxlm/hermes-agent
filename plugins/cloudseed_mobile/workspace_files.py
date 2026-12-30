@@ -54,6 +54,11 @@ def digest(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
 
+def in_private(names):
+    low=[n.lower() for n in names]
+    return any(low[i:i+2] in (['outputs','private'],['evidence','private']) for i in range(len(low)))
+
+
 def parts(path, reveal=False, named_file=False):
     if not isinstance(path,str) or len(path)>4096 or '\x00' in path or '\\' in path or path.startswith('/'):
         raise HTTPException(400,'Invalid relative path')
@@ -69,7 +74,7 @@ def parts(path, reveal=False, named_file=False):
     denied = DENIED - OUTPUT_DIRS if named_file and Path(path).suffix.lower() in ARTIFACT_SUFFIXES else DENIED
     if any(p in denied or p.startswith('.env') or p.startswith('state.db-') or p.endswith(('.pem','.key','.p12','.pfx')) or 'credential' in p or p.startswith('auth.') for p in low):
         raise HTTPException(403,'Sensitive path denied')
-    if not reveal and any(low[i:i+2] in (['outputs','private'],['evidence','private']) for i in range(len(low))):
+    if not reveal and in_private(low):
         raise HTTPException(403,'Explicit private reveal required')
     return pp
 
@@ -353,7 +358,7 @@ def read_file(profile,wid,path,reveal=False,generation=False):
 
 
 def media_open(profile,path):
-    """Original native attachments and accepted Paper card files, without granting the profile/config tree."""
+    """Native attachments, accepted Paper card files and workspace media, without granting the profile/config tree."""
     check_profile(profile)
     target=Path(path)
     if not target.is_absolute(): raise HTTPException(400,'Absolute media path required')
@@ -376,6 +381,13 @@ def media_open(profile,path):
     except FileNotFoundError: raise HTTPException(404,'File not found') from None
     except OSError: raise HTTPException(403,'File access denied') from None
     if fd is not None: return fd
+    # A chat can show media from a workspace other than its own. The app then only has the absolute path, so
+    # match it to a workspace this profile can already browse and open it by that route's own rules.
+    # The private check reads the whole path here: a workspace registered inside ``outputs`` would hide half of it.
+    if target.suffix.lower() in allowed and not in_private(target.parts):
+        for item in sorted(workspaces(profile)['items'],key=lambda w:len(w['root_path']),reverse=True):
+            if target.is_relative_to(item['root_path']):
+                return file_open(profile,item['id'],str(target.relative_to(item['root_path'])))
     raise HTTPException(403,'Path outside profile media roots')
 
 

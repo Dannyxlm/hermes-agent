@@ -179,7 +179,7 @@ def show_card(card: Any, *, session_id: Optional[str] = None) -> str:
         return json.dumps({"ok": False, "error": f"card refused: {limit}",
                            "errors": [{"path": "(card)", "message": limit}]}, ensure_ascii=False)
     # Accepted means drawable: the app fetches these files through the profile's media route, which serves a file
-    # outside Hermes's media roots only when an accepted card granted it (tools/cards/file_grants.py).
+    # outside Hermes's media roots and the profile's workspaces only when an accepted card granted it (tools/cards/file_grants.py).
     from tools.cards.file_grants import grant_card_files
     grant_card_files(card)
     return json.dumps({"ok": True, "card_id": _card_id(card, session_id or "", tool_call_id), "alt": card_alt(card),
