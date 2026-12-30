@@ -1686,8 +1686,9 @@ class ShellFileOperations(FileOperations):
         name is opened in the shell's live directory, never in this process's. Every command ``cd``s to that
         directory as spelled, so only its ``~`` is expanded: it is never a host path to translate."""
         path, cwd = self._expand_path(path), self.shell.cwd
-        if not path or path.startswith(("/", "~")) or not cwd.startswith(("/", "~")):
-            return path  # ``~`` is ``_expand_path``'s to resolve; a drive cwd has its own absolute forms
+        # A ``~`` left here names no account on this backend, so it is a relative name too.
+        if not path or path.startswith("/") or not cwd.startswith(("/", "~")):
+            return path  # a drive cwd has its own absolute forms
         return posixpath.join(self._expand_path(cwd) if cwd.startswith("~") else cwd, path)
 
     def write_denied(self, path: str) -> Optional[str]:
