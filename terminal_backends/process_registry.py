@@ -1955,7 +1955,7 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
 
 
 process_registry = ProcessRegistry()
-# A host that only closes its agent (CLI, TUI backend, worker) never sweeps with ``kill_all``. Daemon threads still run here.
+# A host that only closes its agents (the TUI backend) never sweeps with ``kill_all``. Daemon threads still run here.
 atexit.register(process_registry.wait_until_filed)
 
 
