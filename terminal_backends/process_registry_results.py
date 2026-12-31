@@ -156,7 +156,7 @@ def retain_completed_result(session):
     from terminal_backends.process_registry import save_completed_result
     try:
         save_completed_result(session)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except Exception as exc:  # health: allow BLE001 -- nobody files it again, so any failure must take the live fallback
         session._result_persistence_error = type(exc).__name__
         logger.warning('Completed process %s has no durable result (%s)',
                        session.id, type(exc).__name__, exc_info=True)
@@ -197,8 +197,14 @@ def save_completed_record(record):
 
 
 def failed_result_checkpoint(session):
-    """Once live delivery is possible, a restart cannot prove that it did not happen."""
-    record = completed_result_record(session)
+    """Once live delivery is possible, a restart cannot prove that it did not happen. None for a result that cannot
+    be recorded at all: it must not cost every other process its checkpoint."""
+    try:
+        record = completed_result_record(session)
+        json.dumps(record)
+    except Exception:  # health: allow BLE001 -- whatever broke this one record, the others are still written
+        logger.debug('Completed process %s cannot be checkpointed', session.id, exc_info=True)
+        return None
     return {'session_id': session.id, 'completed_result': record,
             'completion_persistence_error': session._result_persistence_error}
 

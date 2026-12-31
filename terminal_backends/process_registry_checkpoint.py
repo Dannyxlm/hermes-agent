@@ -26,6 +26,7 @@ class ProcessCheckpointMixin:
     _deferred_entries: dict[str, dict[str, Any]]
     #: Homes whose checkpoint was read to its end here. In any other, a process that seems gone may not have been looked for.
     recovered_homes: set[Path]
+    _finished: dict
 
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
@@ -72,8 +73,8 @@ class ProcessCheckpointMixin:
                 entries.extend(item for item in (*(extra_entries or ()), *self._deferred_entries.values())
                                if item.get("session_id") not in tracked_ids)
                 from terminal_backends.process_registry_results import failed_result_checkpoint
-                entries.extend(failed_result_checkpoint(s) for s in self._finished.values()
-                               if s._result_persistence_error)
+                failed = [s for s in self._finished.values() if s._result_persistence_error]
+                entries.extend(filter(None, map(failed_result_checkpoint, failed)))
                 known = {*self._running, *self._finished,
                          *(item.get("session_id") for item in entries)}
             from hermes_cli.active_sessions import _FileLock

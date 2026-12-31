@@ -16,6 +16,7 @@ from pathlib import Path
 from persistence_assembly import open_persistence, profile_scope
 from session_rules.launches import WAIT_LIMIT_S
 from terminal_backends import process_registry as processes
+from terminal_backends.process_registry_finish import being_filed
 from tools.process_launches import end_wait
 from tools.process_registry_delivery import (
     UNSETTLED, parked_cross_home_notification, result_path, uncertain_legacy_notification)
@@ -103,7 +104,7 @@ def _live(registry, process_id: str) -> bool:
         return True
     process = registry.get(process_id)
     # A result that could not be saved is still delivered from memory, or by the next boot from the checkpoint.
-    return process is not None and (not process.exited or bool(process._result_persistence_error))
+    return process is not None and (not process.exited or bool(process._result_persistence_error) or being_filed(process))
 
 
 def _notification(process_id: str, home: Path, homes: Iterable[Path]) -> dict | None:
