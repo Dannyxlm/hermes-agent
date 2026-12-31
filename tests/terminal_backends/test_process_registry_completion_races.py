@@ -5,6 +5,7 @@ Each test forces one interleaving where another caller treated an earlier step a
 """
 
 import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -781,3 +782,73 @@ async def test_the_gateway_watcher_reports_an_exit_only_once_its_result_is_filed
     await asyncio.wait_for(watching, 5)
     assert early == [], 'delivered before the receipt existed'
     assert [state['status'] for state in delivered] == ['pending']
+
+
+_CLOSE_AND_EXIT = """
+import sys, threading, time
+from terminal_backends import process_registry_results as results
+from terminal_backends.process_registry import ProcessSession, process_registry as registry
+done = ProcessSession(id='proc_exit', command='cmd', task_id='task', owner_task_id='task', started_at=time.time(),
+                      output_buffer='final output')
+registry._running[done.id] = done
+save, filing = results.save_completed_record, threading.Event()
+
+def slow_save(record):
+    filing.set()
+    time.sleep(1)
+    save(record)
+
+results.save_completed_record = slow_save
+threading.Thread(target=registry._finish_exited, args=(done, 0), daemon=True).start()  # as every reader thread is
+assert filing.wait(10)
+assert [p['status'] for p in registry.list_sessions()] == ['exited']  # all that closing the agent asks of it
+sys.exit(0)
+"""
+
+
+def test_a_host_that_exits_after_closing_its_agent_keeps_a_result_being_filed(tmp_path, monkeypatch):
+    """A CLI or TUI backend never sweeps every process, so nothing but interpreter exit can wait for the write."""
+    import json
+    from pathlib import Path
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    subprocess.run([sys.executable, '-c', _CLOSE_AND_EXIT], check=True, timeout=60, cwd=Path(module.__file__).parents[1])
+    receipt = tmp_path / 'logs/process-results/proc_exit.json'
+    assert receipt.exists(), 'the host exited while the result was being written'
+    assert json.loads(receipt.read_text())['output'] == 'final output'
+
+
+@pytest.mark.parametrize('stuck', ['storage', 'registry lock', None])
+def test_the_exit_wait_is_bounded_and_free_when_nothing_is_being_filed(stuck):
+    registry = ProcessRegistry()
+    registry._finished['proc_filed'] = _session('proc_filed')  # its event never fires: only a filing may be waited for
+    if stuck == 'storage':
+        registry._finished['proc_stuck'] = _session('proc_stuck', _filing_result=True)
+    elif stuck:
+        registry._lock.acquire()
+    waited = threading.Event()
+    threading.Thread(target=lambda: (registry.wait_until_filed(0.5 if stuck else 30), waited.set()), daemon=True).start()
+    assert waited.wait(0.2) is (stuck is None)
+    assert waited.wait(10)
+
+
+@pytest.mark.parametrize('limit', ['strikes', 'lifetime'])
+def test_a_watch_limit_reached_while_the_process_is_finished_still_queues_one_notice(tmp_path, monkeypatch, limit):
+    """Hitting the limit promises a notice on exit; the finisher may already have looked and seen none armed."""
+    registry = ProcessRegistry()
+    done = _session('proc_promoted', watch_patterns=['ERR'])
+    registry._running[done.id] = done
+    if limit == 'strikes':
+        done._watch_cooldown_until, done._watch_consecutive_strikes = time.time() + 60, module.WATCH_STRIKE_LIMIT - 1
+    else:
+        done._watch_hits = module.WATCH_LIFETIME_MAX_HITS - 1
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    done.exited = False  # the scan had passed its exit check before the finisher claimed the process
+    scanner = threading.Thread(target=registry._check_watch_patterns, args=(done, 'ERR'))
+    scanner.start()
+    wait_until(lambda: done.notify_on_complete)
+    release.set()
+    finisher.join(10)
+    scanner.join(10)
+    assert not finisher.is_alive() and not scanner.is_alive()
+    kinds = [registry.completion_queue.get_nowait()['type'] for _ in range(registry.completion_queue.qsize())]
+    assert kinds.count('completion') == 1 and kinds.count('watch_disabled') == 1

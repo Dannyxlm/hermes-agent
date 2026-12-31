@@ -4,6 +4,7 @@ checkpoint for crash recovery, session-scoped tracking for gateway reset protect
 Nothing runs on the host unless TERMINAL_ENV=local; other backends run in their sandbox.
 """
 
+import atexit
 import codecs
 from contextlib import suppress
 import logging
@@ -350,6 +351,7 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
         matched_pattern = hits[0][0]
         matched_lines = [line for _, line in hits]
         now = time.time()
+        struck_out = lifetime_exhausted = False
         with session._lock:
             if session._watch_cooldown_until and now < session._watch_cooldown_until:
                 # Inside the cooldown: drop, count one strike per window, disable +
@@ -361,30 +363,32 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
                 session._watch_consecutive_strikes += 1
                 if session._watch_consecutive_strikes < WATCH_STRIKE_LIMIT:
                     return
-                session._watch_disabled = True
-                # Promote so the agent still gets exactly one notification on exit,
-                # plus exactly one summary so it sees why things went quiet.
-                session.notify_on_complete = True
-                self._emit_watch_disabled(
-                    session, session._watch_suppressed,
-                    f"{WATCH_STRIKE_LIMIT} consecutive rate-limit windows triggered "
-                    f"(min spacing {WATCH_MIN_INTERVAL_SECONDS}s). ")
-                return
-            # Cooldown expired. A prior window with no drops resets the
-            # consecutive-strike counter (healthy cadence again).
-            if session._watch_cooldown_until and not session._watch_strike_candidate:
-                session._watch_consecutive_strikes = 0
-            session._watch_strike_candidate = False
-            # Emit and start a new cooldown window.
-            session._watch_cooldown_until = now + WATCH_MIN_INTERVAL_SECONDS
-            session._watch_hits += 1
+                session._watch_disabled = struck_out = True
+            else:
+                # Cooldown expired. A prior window with no drops resets the
+                # consecutive-strike counter (healthy cadence again).
+                if session._watch_cooldown_until and not session._watch_strike_candidate:
+                    session._watch_consecutive_strikes = 0
+                session._watch_strike_candidate = False
+                # Emit and start a new cooldown window.
+                session._watch_cooldown_until = now + WATCH_MIN_INTERVAL_SECONDS
+                session._watch_hits += 1
+                # Lifetime cap: this match is still delivered, but no further ones.
+                if session._watch_hits >= WATCH_LIFETIME_MAX_HITS:
+                    session._watch_disabled = lifetime_exhausted = True
             suppressed = session._watch_suppressed
-            session._watch_suppressed = 0
-            # Lifetime cap: this match is still delivered, but no further ones.
-            lifetime_exhausted = session._watch_hits >= WATCH_LIFETIME_MAX_HITS
-            if lifetime_exhausted:
-                session._watch_disabled = True
-                session.notify_on_complete = True
+            if not struck_out:
+                session._watch_suppressed = 0
+        if struck_out or lifetime_exhausted:
+            # Promote so the agent still gets exactly one notification on exit, even if another thread is
+            # finishing the process now. Outside the session lock: arming takes the registry lock first.
+            self.arm_completion_notice(session)
+        if struck_out:  # plus exactly one summary so it sees why things went quiet
+            self._emit_watch_disabled(
+                session, suppressed,
+                f"{WATCH_STRIKE_LIMIT} consecutive rate-limit windows triggered "
+                f"(min spacing {WATCH_MIN_INTERVAL_SECONDS}s). ")
+            return
         output = "\n".join(matched_lines[:20])
         if len(output) > 2000:
             output = output[:2000] + "\n...(truncated)"
@@ -1950,9 +1954,9 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
         self._poll_observed &= tracked
 
 
-
-
 process_registry = ProcessRegistry()
+# A host that only closes its agent (CLI, TUI backend, worker) never sweeps with ``kill_all``. Daemon threads still run here.
+atexit.register(process_registry.wait_until_filed)
 
 
 def transform_process_output(output: str, *, command: str, returncode: Optional[int], task_id: str = "") -> str:

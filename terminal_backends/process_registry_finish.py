@@ -93,10 +93,14 @@ class ProcessFinishMixin:
 
     def wait_until_filed(self, timeout: float = 5.0) -> None:
         """Give results still being written time to land: their threads are daemons, so a host that exits now would
-        lose them. Bounded, since storage may be what is stuck."""
-        with self._lock:
-            filing = [s for s in self._finished.values() if s._filing_result]
+        lose them. Bounded, the registry lock included, since storage may be what is stuck."""
         deadline = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=timeout):
+            return
+        try:
+            filing = [s for s in self._finished.values() if s._filing_result]
+        finally:
+            self._lock.release()
         for session in filing:
             session._completion_event.wait(max(0.0, deadline - time.monotonic()))
 
