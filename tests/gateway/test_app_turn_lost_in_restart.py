@@ -14,13 +14,19 @@ import time
 
 import pytest
 
-from gateway.session_authority import initialize_session_authority
+from agent.turn_failure_copy import FAILED_TURN_NOTICE
+from gateway.config import Platform
+from gateway.session import SessionSource
+from gateway.session_authority import LiveSession, initialize_session_authority
 from gateway.session_contract import SessionRef, Submission
+from gateway.session_controls import AuthorityConnection
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import transcript_rows
-from tests.fixtures.storage_seed import seed_messages
+from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon, rpc, websocket
-from tests.gateway.test_unknown_automation_settles import _lost_head_then_restart, _person_head, _statuses
+from tests.gateway.test_unknown_automation_settles import (
+    Peer, _automation_head, _lost_head_then_restart, _person_head, _runner, _statuses,
+)
 from tests.waiting import async_wait_until
 
 NOTICE = 'interrupted before Hermes finished it'
@@ -201,6 +207,56 @@ async def test_a_reply_that_was_saved_before_the_crash_is_not_called_interrupted
         store.close_all_db_handles()
 
 
+async def _batch_with_a_note_then_restart(tmp_path, monkeypatch, *, written=()):
+    """A message and a background result claimed together, then the owner dies having written *written*."""
+    store, runner = _runner(tmp_path, monkeypatch, [])
+    db, source = store.persistence, SessionSource(platform=Platform.TELEGRAM, chat_id='gw10')
+    seed_session(db, 's', 'telegram')
+    first = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
+    first.sessions['s'] = LiveSession(source, 's')
+    first._schedule = lambda ref: None
+    actor = AuthorityConnection(first, Peer(), {'user_id': 'human'}).actor
+    note_id = await _automation_head(first, actor, SessionRef('p', 's'))
+    head_id = await _person_head(first, actor, SessionRef('p', 's'))
+    db.admissions.claim(epoch=first.epoch, session_id='s', head=note_id, batch=(head_id,))
+    if written:
+        seed_messages(db, 's', *written)
+    return store, await _boot_again(first, runner, 'owner-2'), {note_id, head_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('replied', [False, True], ids=['before_its_first_write', 'after_its_reply'])
+async def test_a_lost_message_batched_with_a_background_result_stays_in_the_chat(tmp_path, monkeypatch, replied):
+    """The note has no words of the person's to keep; the message beside it does."""
+    joined = '[Internal notification, not user input]\nHEAD\n\n[User message]\nHEAD'
+    store, authority, batch = await _batch_with_a_note_then_restart(tmp_path, monkeypatch, written=(
+        {'role': 'user', 'content': joined, 'display_metadata': {'submission_id': 'head', 'submission_ids': ['head']}},
+        {'role': 'assistant', 'content': 'ALL DONE', 'finish_reason': 'stop'}) if replied else ())
+    try:
+        assert _statuses(authority.persistence) == dict.fromkeys(batch, ('terminal', 'interrupted'))
+        shown = _user_and_notices(authority)
+        if replied:
+            assert shown == [('user', joined)]  # one turn answered both
+        else:
+            assert shown[0] == ('user', 'HEAD') and len(shown) == 2 and NOTICE in shown[1][1]
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_already_said_it_failed_gets_no_second_notice(tmp_path, monkeypatch):
+    """Shutdown let the turn close itself; the kill came before its receipt was saved."""
+    closed = {'role': 'assistant', 'content': FAILED_TURN_NOTICE, 'display_kind': 'failed_turn',
+              'display_metadata': {'error': 'provider down'}}
+    store, authority, head_id, _ = await _lost_without_settlement(
+        tmp_path, monkeypatch, [], prepare=lambda a: seed_messages(a.persistence, 's', closed))
+    try:
+        assert _statuses(authority.persistence)[head_id] == ('terminal', 'interrupted')
+        assert _user_and_notices(authority) == [('user', 'HEAD'), ('assistant', FAILED_TURN_NOTICE)]
+    finally:
+        store.close_all_db_handles()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('tail', [
     {'role': 'assistant', 'content': 'half an ans', 'finish_reason': 'interrupted'},
@@ -237,8 +293,6 @@ async def test_messages_left_for_days_behind_a_lost_turn_wait_for_the_person(tmp
         authority = await _boot_again(authority, authority.runner, 'owner-4')
         await _drained(authority)
         assert executed == []
-        from gateway.session_controls import AuthorityConnection
-        from tests.gateway.test_unknown_automation_settles import Peer
         actor = AuthorityConnection(authority, Peer(), {'user_id': 'human'}).actor
         await authority.submit(actor, Submission('back', SessionRef('p', 's'), {'text': 'BACK'}, 'queue'),
                                resumes_hold=True)  # as prompt.submit sends it
@@ -307,8 +361,6 @@ async def test_a_lost_turns_open_question_never_blocks_a_waiting_message(tmp_pat
     try:
         if not waiting:
             assert _statuses(authority.persistence)[head_id] == ('unknown', None)
-            from gateway.session_controls import AuthorityConnection
-            from tests.gateway.test_unknown_automation_settles import Peer
             actor = AuthorityConnection(authority, Peer(), {'user_id': 'human'}).actor
             await authority.submit(actor, Submission('next', SessionRef('p', 's'), {'text': 'NEXT'}, 'queue'))
         await _drained(authority)

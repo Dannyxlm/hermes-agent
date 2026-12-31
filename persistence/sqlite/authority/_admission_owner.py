@@ -211,21 +211,25 @@ def close_discarded_turn(holder, conn, row, notice=None, *, replace_after=None, 
 def keep_lost_input(holder, conn, row, members, notice):
     """The owner settles an app message nobody was asked about: its transcript is the only place the person can
     see it. A turn that died before its first write gets the message's own row, ahead of the notice. One whose
-    finished reply is already the tail needs no notice: calling an answered message interrupted only invites a
-    second run (``None`` keeps ``close_discarded_turn`` to an open tail, as a person's Discard does). Any other
-    lost execution keeps *notice* and its transcript as they are."""
+    finished reply, or own failed-turn boundary, is already the tail needs no notice: calling an answered message
+    interrupted only invites a second run, and a closed failure was already reported (``None`` keeps
+    ``close_discarded_turn`` to an open tail, as a person's Discard does). A background result claimed in the same
+    batch is not a person's message, so it is never written, but the messages beside it still are. An execution
+    with no app message keeps *notice* and its transcript as they are."""
     import time
+    from session_rules.turns import FAILED_TURN_DISPLAY_KIND
     from ..conversation._store.messages import _append_messages_in_transaction, _decode_content, _decode_display_metadata
     from ._admission_store import _canonical_chain
     from ._local import local_physical_target
-    sent = [(member['request_id'], json.loads(member['payload_json'])) for member in members]
-    if row['transcript_mark'] is None or any(
-            {'native_text_v1', 'local_automation_v1', 'api_turn_v1'} & payload.keys() for _, payload in sent):
+    claimed = [(member['request_id'], json.loads(member['payload_json'])) for member in members]
+    sent = [(request_id, payload) for request_id, payload in claimed
+            if not {'native_text_v1', 'local_automation_v1', 'api_turn_v1'} & payload.keys()]
+    if row['transcript_mark'] is None or not sent:
         return notice
     chain = _canonical_chain(conn, local_physical_target(conn, row['target_session_id']))
     # Archived rows count: a compaction inside the lost turn moves its message out of the live transcript.
     written = conn.execute(
-        f"SELECT id, session_id, active, role, content, tool_calls, finish_reason, display_metadata FROM messages "
+        f"SELECT id, session_id, active, role, content, tool_calls, finish_reason, display_kind, display_metadata FROM messages "
         f"WHERE session_id IN ({','.join('?' * len(chain))}) AND id>? AND role IN ('user','assistant','tool') ORDER BY id",
         (*chain, row['transcript_mark'])).fetchall()
     shown, last = set(), 0
@@ -247,9 +251,10 @@ def keep_lost_input(holder, conn, row, members, notice):
         _append_messages_in_transaction(holder, conn, chain[-1], lost)
         return notice
     tail = next((m for m in reversed(written) if m['session_id'] == chain[-1] and m['active']), None)
-    answered = (tail is not None and tail['id'] > last and tail['role'] == 'assistant'
-                and tail['finish_reason'] == 'stop' and tail['tool_calls'] in (None, '', '[]'))
-    return None if answered else notice
+    ended = (tail is not None and tail['id'] > last and tail['role'] == 'assistant'
+             and tail['tool_calls'] in (None, '', '[]')
+             and (tail['finish_reason'] == 'stop' or tail['display_kind'] == FAILED_TURN_DISPLAY_KIND))
+    return None if ended else notice
 
 
 # A failed settlement: this owner's started claim becomes ``unknown``; a terminal or unknown row keeps its status.

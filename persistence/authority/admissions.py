@@ -430,7 +430,7 @@ class AdmissionRepository(Protocol):
 
         A row already terminal at ``generation`` (``interrupted``, or with a stored result) replays; a row not ``unknown`` at ``generation`` refuses ``stale_generation``. ``captured`` commits (outcome and stored result) when the row's ``owner_epoch`` is ``epoch``; then the discarded-turn closer runs, with ``notice`` unless ``captured`` committed; the workers retire, the row goes terminal, a thread brief's waits end as in ``settle``, and the revision bumps. Every ``unknown`` member of the row's execution resolves identically in the same write (one closer, ``captured`` stored for each member, each terminal with the same outcome).
 
-        ``owner_settle`` (the owner settling a lost chat turn itself, never an operator's Discard): an already-terminal row refuses ``stale_generation`` instead of replaying, so exactly one caller wins the transition and may announce it. An app message's text is appended when the transcript never got it, and ``notice`` is dropped when the turn's finished reply is already the tail.
+        ``owner_settle`` (the owner settling a lost chat turn itself, never an operator's Discard): an already-terminal row refuses ``stale_generation`` instead of replaying, so exactly one caller wins the transition and may announce it. An app message's text is appended when the transcript never got it, and ``notice`` is dropped when the turn's finished reply or its own failed-turn boundary is already the tail.
         """
         ...
 

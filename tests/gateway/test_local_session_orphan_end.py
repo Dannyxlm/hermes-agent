@@ -144,12 +144,13 @@ async def test_a_viewer_back_within_the_grace_keeps_the_session_open(tmp_path, m
 
 @pytest.mark.asyncio
 async def test_an_orphan_end_leaves_an_unknown_turn_for_its_user(tmp_path, monkeypatch):
-    """Nobody closed the session, so nobody decided to drop the turn a hard-killed owner lost."""
+    """Nobody closed the session, so nobody decided to drop the turn a hard-killed owner lost. A one-shot's:
+    a message typed in an app settles at boot (``test_app_turn_lost_in_restart.py``)."""
     armed = _capture_timers(monkeypatch)
     first, _ = await _owner(tmp_path, monkeypatch)
     sid = _create(first).session_id
     first.persistence.admissions.admit(epoch=first.epoch, principal_id=first.sessions[sid].source.user_id,
-                                       session_id=sid, request_id='r1', payload={'text': 'mid-turn'})
+                                       session_id=sid, request_id='r1', payload={'text': 'mid-turn', 'finite': True})
     row = first.persistence.admissions.claim(epoch=first.epoch, session_id=sid)
     authority, finalized = await _owner(tmp_path, monkeypatch)  # SIGKILL, then the next owner
     assert authority.persistence.admissions.get(admission_id=row.admission_id).status == 'unknown'

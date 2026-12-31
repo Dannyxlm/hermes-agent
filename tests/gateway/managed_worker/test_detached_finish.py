@@ -96,7 +96,7 @@ def test_same_admission_finishes_across_owner_loss(tmp_path, committed, worker_d
             messages = asyncio.run(receive_result(next_owner, sid))
             [[got_id, got_status, outcome, owner_epoch]] = admissions()
             if worker_dies:
-                assert (got_id, got_status, outcome) == (admission_id, 'unknown', None)
+                assert (got_id, got_status, outcome) == (admission_id, 'terminal', 'interrupted')
                 assert not (home / 'after-finish.json').exists()
             else:
                 assert (got_id, got_status, outcome) == (admission_id, 'terminal', 'completed')
