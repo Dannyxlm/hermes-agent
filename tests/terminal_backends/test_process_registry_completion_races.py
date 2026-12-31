@@ -5,6 +5,7 @@ Each test forces one interleaving where another caller treated an earlier step a
 """
 
 import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ from gateway import systemd_scope
 from gateway.session_context import scoped_current_session_id
 import terminal_backends.process_registry as module
 from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+from tests.waiting import async_wait_until, wait_until
 
 
 def _session(sid: str, **fields) -> ProcessSession:
@@ -607,3 +609,246 @@ def test_capacity_pruning_keeps_a_session_whose_scope_stop_is_pending(monkeypatc
 
     assert session.id in registry._finished
     assert "proc_newer_0" not in registry._finished  # the oldest prunable one goes instead
+
+
+def _finish_paused_while_filing(registry, session, monkeypatch, tmp_path):
+    """Finish *session* and stop inside the receipt write; returns (finisher, release)."""
+    from terminal_backends import process_registry_results as results
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr(module, '_checkpoint_path', lambda: tmp_path / 'processes.json')
+    filing, release = threading.Event(), threading.Event()
+    save = results.save_completed_record
+
+    def slow_save(record):
+        filing.set()
+        assert release.wait(10)
+        return save(record)
+
+    monkeypatch.setattr(results, 'save_completed_record', slow_save)
+    finisher = threading.Thread(target=registry._finish_exited, args=(session, 0))
+    finisher.start()
+    assert filing.wait(10)
+    return finisher, release
+
+
+def test_a_slow_receipt_write_does_not_block_lookups_of_other_processes(tmp_path, monkeypatch):
+    """The gateway looks processes up on its event loop: one process's disk write must not stop every chat."""
+    registry = ProcessRegistry()
+    done, other = _session('proc_done'), _session('proc_other')
+    registry._running.update({done.id: done, other.id: other})
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    found, answered = [], threading.Event()
+
+    def look_up():
+        found.append(registry.get(other.id))
+        answered.set()
+
+    reader = threading.Thread(target=look_up)
+    reader.start()
+    try:
+        assert answered.wait(2), 'a lookup waited for another process to be filed'
+        assert not done._completion_event.is_set(), 'waiters were released before the result was durable'
+    finally:
+        release.set()
+        finisher.join(10)
+        reader.join(10)
+    assert found == [other]
+    assert done._completion_event.is_set()
+
+
+def test_a_checkpoint_written_while_a_result_is_filed_keeps_the_process(tmp_path, monkeypatch):
+    """A crash before the receipt lands must leave the next boot something to recover."""
+    import json
+    registry = ProcessRegistry()
+    done = _session('proc_filing', pid=4242)
+    registry._running[done.id] = done
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    writer = threading.Thread(target=registry._write_checkpoint)
+    writer.start()
+    try:
+        writer.join(2)
+        assert not writer.is_alive()
+        assert [e['session_id'] for e in json.loads((tmp_path / 'processes.json').read_text())] == ['proc_filing']
+    finally:
+        release.set()
+        finisher.join(10)
+        writer.join(10)
+    assert json.loads((tmp_path / 'processes.json').read_text()) == []
+
+
+def test_a_notice_armed_while_the_result_is_filed_is_queued_once(tmp_path, monkeypatch):
+    registry = ProcessRegistry()
+    done = _session('proc_late_arm')
+    registry._running[done.id] = done
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    armer = threading.Thread(target=registry.arm_completion_notice, args=(done,))
+    armer.start()
+    wait_until(lambda: done.notify_on_complete)
+    release.set()
+    finisher.join(10)
+    armer.join(10)
+    assert not finisher.is_alive() and not armer.is_alive()
+    assert registry.completion_queue.qsize() == 1
+
+
+@pytest.mark.parametrize('broken', ['receipt', 'record'])
+def test_an_unexpected_filing_error_still_tells_everyone_and_keeps_the_result(tmp_path, monkeypatch, broken):
+    """Any error, not only a storage one: the process already left the running table, so nobody would try again."""
+    import json
+    from terminal_backends import process_registry_results as results
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr(module, '_checkpoint_path', lambda: tmp_path / 'processes.json')
+    registry = ProcessRegistry()
+    done = _session('proc_boom', notify_on_complete=True, parent_session_id='owner', session_key='owner',
+                    output_buffer='final output')
+    other = _session('proc_other', pid=4242)
+    registry._running.update({done.id: done, other.id: other})
+
+    def boom(*_args):
+        raise TypeError('not serializable')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(results, 'save_completed_record' if broken == 'receipt' else 'completed_result_record', boom)
+        registry._finish_exited(done, 0)
+        assert done._completion_event.is_set() and not done._filing_result
+        event = registry.completion_queue.get_nowait()
+        assert (event['output'], event['_process_result_durability_error']) == ('final output', 'TypeError')
+        assert registry.wait(done.id, timeout=3)['output'] == 'final output'
+        saved = [e['session_id'] for e in json.loads((tmp_path / 'processes.json').read_text())]
+        # A result that cannot even be recorded must not cost the other processes their checkpoint.
+        assert saved == (['proc_other', 'proc_boom'] if broken == 'receipt' else ['proc_other'])
+    registry._write_checkpoint()
+    recovered = ProcessRegistry()
+    monkeypatch.setattr(recovered, '_detached_host_fate', lambda *_a: 'gone')
+    recovered.recover_from_checkpoint()
+    receipt = json.loads((tmp_path / 'logs/process-results/proc_boom.json').read_text())
+    assert (receipt['output'], receipt['exit_code']) == ('final output', 0)
+
+
+def test_stopping_every_process_waits_for_a_result_still_being_filed(tmp_path, monkeypatch):
+    """The host exits right after this sweep, and the finishing thread is a daemon: it would die mid-write."""
+    registry = ProcessRegistry()
+    done = _session('proc_last')
+    registry._running[done.id] = done
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    swept = threading.Event()
+    sweep = threading.Thread(target=lambda: (registry.kill_all(source='gateway_shutdown'), swept.set()))
+    sweep.start()
+    try:
+        assert not swept.wait(0.3), 'the sweep returned while a result was being written'
+    finally:
+        release.set()
+        finisher.join(10)
+        sweep.join(10)
+    assert swept.is_set()
+    assert (tmp_path / 'logs/process-results/proc_last.json').exists()
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_watcher_reports_an_exit_only_once_its_result_is_filed(tmp_path, monkeypatch):
+    """The watcher settles the notice in the receipt, so it must not deliver before there is one."""
+    import asyncio
+    from gateway import thread_waits
+    from gateway.run import GatewayRunner
+    from tools.process_registry_delivery import notification_state
+    registry = ProcessRegistry()
+    monkeypatch.setattr(module, 'process_registry', registry)
+    done = _session('proc_watched', notify_on_complete=True, parent_session_id='owner', session_key='owner')
+    registry._running[done.id] = done
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    runner, delivered = cast(Any, object.__new__(GatewayRunner)), []
+
+    async def deliver(_text, event):
+        delivered.append(notification_state(event))
+        return True
+
+    async def idle(*_args):
+        return False
+
+    runner._load_background_notifications_mode = lambda: 'off'
+    runner._enqueue_process_completion_notification = deliver
+    runner._launching_turn_active = idle
+    watching = asyncio.create_task(runner._watch_process(
+        {'session_id': done.id, 'check_interval': 0, 'notify_on_complete': True, 'session_key': 'owner'}))
+    looks, look_up = [], registry.get
+    monkeypatch.setattr(registry, 'get', lambda sid: looks.append(sid) or look_up(sid))
+    try:
+        await async_wait_until(lambda: delivered or len(looks) > 2)
+        early = list(delivered)
+        assert thread_waits._live(registry, done.id), 'a brief waiting for it would be told it was lost'
+    finally:
+        release.set()
+        await asyncio.to_thread(finisher.join, 10)
+    await asyncio.wait_for(watching, 5)
+    assert early == [], 'delivered before the receipt existed'
+    assert [state['status'] for state in delivered] == ['pending']
+
+
+_CLOSE_AND_EXIT = """
+import sys, threading, time
+from terminal_backends import process_registry_results as results
+from terminal_backends.process_registry import ProcessSession, process_registry as registry
+done = ProcessSession(id='proc_exit', command='cmd', task_id='task', owner_task_id='task', started_at=time.time(),
+                      output_buffer='final output')
+registry._running[done.id] = done
+save, filing = results.save_completed_record, threading.Event()
+
+def slow_save(record):
+    filing.set()
+    time.sleep(1)
+    save(record)
+
+results.save_completed_record = slow_save
+threading.Thread(target=registry._finish_exited, args=(done, 0), daemon=True).start()  # as every reader thread is
+assert filing.wait(10)
+assert [p['status'] for p in registry.list_sessions()] == ['exited']  # all that closing the agent asks of it
+sys.exit(0)
+"""
+
+
+def test_a_host_that_exits_after_closing_its_agent_keeps_a_result_being_filed(tmp_path, monkeypatch):
+    """A CLI or TUI backend never sweeps every process, so nothing but interpreter exit can wait for the write."""
+    import json
+    from pathlib import Path
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    subprocess.run([sys.executable, '-c', _CLOSE_AND_EXIT], check=True, timeout=60, cwd=Path(module.__file__).parents[1])
+    receipt = tmp_path / 'logs/process-results/proc_exit.json'
+    assert receipt.exists(), 'the host exited while the result was being written'
+    assert json.loads(receipt.read_text())['output'] == 'final output'
+
+
+@pytest.mark.parametrize('stuck', ['storage', 'registry lock', None])
+def test_the_exit_wait_is_bounded_and_free_when_nothing_is_being_filed(stuck):
+    registry = ProcessRegistry()
+    registry._finished['proc_filed'] = _session('proc_filed')  # its event never fires: only a filing may be waited for
+    if stuck == 'storage':
+        registry._finished['proc_stuck'] = _session('proc_stuck', _filing_result=True)
+    elif stuck:
+        registry._lock.acquire()
+    waited = threading.Event()
+    threading.Thread(target=lambda: (registry.wait_until_filed(0.5 if stuck else 30), waited.set()), daemon=True).start()
+    assert waited.wait(0.2) is (stuck is None)
+    assert waited.wait(10)
+
+
+@pytest.mark.parametrize('limit', ['strikes', 'lifetime'])
+def test_a_watch_limit_reached_while_the_process_is_finished_still_queues_one_notice(tmp_path, monkeypatch, limit):
+    """Hitting the limit promises a notice on exit; the finisher may already have looked and seen none armed."""
+    registry = ProcessRegistry()
+    done = _session('proc_promoted', watch_patterns=['ERR'])
+    registry._running[done.id] = done
+    if limit == 'strikes':
+        done._watch_cooldown_until, done._watch_consecutive_strikes = time.time() + 60, module.WATCH_STRIKE_LIMIT - 1
+    else:
+        done._watch_hits = module.WATCH_LIFETIME_MAX_HITS - 1
+    finisher, release = _finish_paused_while_filing(registry, done, monkeypatch, tmp_path)
+    done.exited = False  # the scan had passed its exit check before the finisher claimed the process
+    scanner = threading.Thread(target=registry._check_watch_patterns, args=(done, 'ERR'))
+    scanner.start()
+    wait_until(lambda: done.notify_on_complete)
+    release.set()
+    finisher.join(10)
+    scanner.join(10)
+    assert not finisher.is_alive() and not scanner.is_alive()
+    kinds = [registry.completion_queue.get_nowait()['type'] for _ in range(registry.completion_queue.qsize())]
+    assert kinds.count('completion') == 1 and kinds.count('watch_disabled') == 1

@@ -8,6 +8,7 @@ that delivers it would look.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from contextlib import suppress
 
@@ -25,7 +26,15 @@ def owner_home_scope(session):
     return profile_home_scope(session.owner_profile_home or None)
 
 
+def being_filed(session) -> bool:
+    """It ended, but its receipt is still being written: whoever goes by that receipt must look again later."""
+    return getattr(session, "_filing_result", False) is True
+
+
 class ProcessFinishMixin:
+    _lock: threading.Lock
+    _finished: dict
+
     def _move_to_finished(self, session) -> bool:
         """Move a session from running to finished.
         Idempotent: kill_process() and the reader thread can both call this; only
@@ -34,40 +43,66 @@ class ProcessFinishMixin:
         with owner_home_scope(session) as owned:  # before the lock: binding a profile reads its config
             with self._lock:
                 was_running = session.id in self._running
+                # Whoever arms a notice after the claim publishes it (``arm_completion_notice``), so the owner
+                # publishes only one armed before it.
+                armed = session.notify_on_complete
                 if was_running:
-                    session._finish_claimed = True
+                    session._finish_claimed = session._filing_result = True
                     session.exited_at = time.time()
-                    # Attempt durability before exposing finality. Storage failures keep
-                    # a checkpoint snapshot but must not wedge a finite parent's wait.
-                    if owned:
-                        retain_completed_result(session)
-                    else:
-                        self._keep_result_for_next_boot(session)
                     self._running.pop(session.id)
                     if session.expires_at:
                         self._expiry_changed.notify()
                 self._finished[session.id] = session
-            self._release_job_group(session)
-            if session._adoption_sentinel:
-                with suppress(OSError):
-                    session._adoption_sentinel.unlink(missing_ok=True)
-            # Release the retained Popen/PTY handles now: otherwise every
-            # finished-but-unpruned session keeps its stdout pipe (or PTY master)
-            # FD open until FINISHED_TTL_SECONDS elapses, and heavy background
-            # churn can exhaust the gateway's FD limit. On the reader-thread path
-            # the pipe is already at EOF; on the kill/reconcile paths the reader
-            # may still be draining — its next read raises on the closed stream
-            # and the loop exits, dropping at most the unread tail of a process
-            # that was just killed. poll()/wait()/read_log() serve from the
-            # buffered ``output_buffer``, never from the pipe.
             try:
-                self._publish_finished(session, was_running)
+                if was_running:
+                    self._file_result(session, owned)
+                self._release_job_group(session)
+                if session._adoption_sentinel:
+                    with suppress(OSError):
+                        session._adoption_sentinel.unlink(missing_ok=True)
+                # Release the retained Popen/PTY handles now: otherwise every
+                # finished-but-unpruned session keeps its stdout pipe (or PTY master)
+                # FD open until FINISHED_TTL_SECONDS elapses, and heavy background
+                # churn can exhaust the gateway's FD limit. On the reader-thread path
+                # the pipe is already at EOF; on the kill/reconcile paths the reader
+                # may still be draining — its next read raises on the closed stream
+                # and the loop exits, dropping at most the unread tail of a process
+                # that was just killed. poll()/wait()/read_log() serve from the
+                # buffered ``output_buffer``, never from the pipe.
+                self._publish_finished(session, was_running and armed)
             finally:
                 # The owner releases waiters only after its notice is queued (or its publish
                 # failed, so a waiter never parks forever). A duplicate leaves the event to it.
                 if was_running or not session._finish_claimed:
                     session._completion_event.set()
         return was_running
+
+    def _file_result(self, session, owned: bool) -> None:
+        """Attempt durability before the notice and the waiters' release, but never under the registry lock: this
+        writes the launch store and the receipt, and the gateway's event loop takes that lock for every process
+        lookup. The process has left ``_running``, so nobody files it again: a failure keeps a checkpoint snapshot,
+        and must neither wedge a finite parent's wait nor swallow the notice. ``_filing_result`` covers the gap for
+        those who read a finished process's receipt (``being_filed``)."""
+        try:
+            if owned:
+                retain_completed_result(session)
+            else:
+                self._keep_result_for_next_boot(session)
+        finally:
+            session._filing_result = False
+
+    def wait_until_filed(self, timeout: float = 5.0) -> None:
+        """Give results still being written time to land: their threads are daemons, so a host that exits now would
+        lose them. Bounded, the registry lock included, since storage may be what is stuck."""
+        deadline = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=timeout):
+            return
+        try:
+            filing = [s for s in self._finished.values() if s._filing_result]
+        finally:
+            self._lock.release()
+        for session in filing:
+            session._completion_event.wait(max(0.0, deadline - time.monotonic()))
 
     @staticmethod
     def _keep_result_for_next_boot(session) -> None:
@@ -77,12 +112,12 @@ class ProcessFinishMixin:
         logger.warning("Completed process %s has no durable result (%s)", session.id, OWNER_UNAVAILABLE)
         finish_process_launch(session)
 
-    def _publish_finished(self, session, was_running: bool) -> None:
+    def _publish_finished(self, session, announce: bool) -> None:
         self._release_finished_handles(session)
         if not session.sandbox_key:
             self._write_checkpoint()
         # An awaited exit has one consumer, the gateway: its watcher delivers it, and its sweep an orphaned receipt.
-        if was_running and session.notify_on_complete and not session.awaited:
+        if announce and session.notify_on_complete and not session.awaited:
             event = completion_event(session)
             event.update(producer_fields(session.sandbox_key))
             if session.sandbox_key:

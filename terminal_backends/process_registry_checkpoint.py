@@ -26,6 +26,7 @@ class ProcessCheckpointMixin:
     _deferred_entries: dict[str, dict[str, Any]]
     #: Homes whose checkpoint was read to its end here. In any other, a process that seems gone may not have been looked for.
     recovered_homes: set[Path]
+    _finished: dict
 
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """Subclass supplies the live PID decision. See ProcessRegistry."""
@@ -49,10 +50,11 @@ class ProcessCheckpointMixin:
         try:
             with self._lock:
                 entries = []
-                for s in self._running.values():
+                filing = [s for s in self._finished.values() if s._filing_result and not s._result_persistence_error]
+                for s in (*(r for r in self._running.values() if not r.exited), *filing):
                     # A hosted agent's process is not this host's to persist: its record (command,
                     # cwd, owner) stays in memory, whoever triggers the write (scoped or not).
-                    if s.exited or s.sandbox_key:
+                    if s.sandbox_key:
                         continue
                     # Backfill the start time so recovery can detect PID recycling
                     # even for sessions spawned before this field existed.
@@ -71,8 +73,8 @@ class ProcessCheckpointMixin:
                 entries.extend(item for item in (*(extra_entries or ()), *self._deferred_entries.values())
                                if item.get("session_id") not in tracked_ids)
                 from terminal_backends.process_registry_results import failed_result_checkpoint
-                entries.extend(failed_result_checkpoint(s) for s in self._finished.values()
-                               if s._result_persistence_error)
+                failed = [s for s in self._finished.values() if s._result_persistence_error]
+                entries.extend(filter(None, map(failed_result_checkpoint, failed)))
                 known = {*self._running, *self._finished,
                          *(item.get("session_id") for item in entries)}
             from hermes_cli.active_sessions import _FileLock

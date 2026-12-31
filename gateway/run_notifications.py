@@ -1889,6 +1889,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         from terminal_backends.process_registry import process_registry
         from agent.completion_notices.rendering import format_process_notification, should_surface_notification
         from gateway.session_finite import held_for_finite_turn
+        from gateway.process_completion_delivery import filed_process
         session_id = watcher["session_id"]
         interval = watcher["check_interval"]
         platform_name = watcher.get("platform", "")
@@ -1904,20 +1905,16 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         retry_interval = interval
         while True:
             await asyncio.sleep(retry_interval)
-            session = process_registry.get(session_id)
+            session = await filed_process(process_registry, session_id)
             if session is None or getattr(session, "wait_given_up", False):
                 break
             surface = should_surface_notification({
                 "owner_task_id": getattr(session, "owner_task_id", ""),
                 "task_id": getattr(session, "task_id", ""),
             })
-            if not surface:
-                # Recheck live ownership next tick: handoff retains notification intent.
-                if session.exited:
-                    break
-                continue
-            if silent:
-                # Still wait for the process to exit so we can log it, but don't push any messages.
+            if silent or not surface:
+                # Push nothing, but wait for the exit, to log it. Recheck live ownership next tick: handoff retains
+                # notification intent.
                 if session.exited:
                     break
                 continue

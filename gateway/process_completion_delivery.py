@@ -7,11 +7,20 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from terminal_backends.process_registry_finish import being_filed
 from terminal_backends.process_registry_results import RESULT_RETENTION_SECONDS
 from tools.process_launches import end_wait
 from tools.process_registry_delivery import UNSETTLED, admission_process_events, notification_state, result_path, settle_notification
 
 logger = logging.getLogger(__name__)
+
+
+async def filed_process(registry, process_id):
+    """``registry.get``, but one that just ended is returned only once its receipt is written: that receipt decides,
+    and records, how the notice is delivered."""
+    while being_filed(session := registry.get(process_id)):
+        await asyncio.sleep(0.05)
+    return session
 
 
 def acknowledge_process_admission(event, receipt):
