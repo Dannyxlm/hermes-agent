@@ -49,7 +49,9 @@ async def _restarted_owner_with_unknown_head(tmp_path, monkeypatch, executed):
     actor = AuthorityConnection(first, Peer(), {'user_id': 'human'}).actor
     # Admit the head and claim it without draining: the owner dies mid-turn.
     first._schedule = lambda ref: None
-    head = await first.submit(actor, Submission('head', ref, {'text': 'HEAD'}, 'queue'))
+    # A one-shot: its sender decides what happens to it, so it stays ``unknown`` until resolved. (A message
+    # typed in an app settles at boot: test_app_turn_lost_in_restart.)
+    head = await first.submit(actor, Submission('head', ref, {'text': 'HEAD', 'finite': True}, 'queue'))
     follower = await first.submit(actor, Submission('follower', ref, {'text': 'FOLLOWER'}, 'queue'))
     claimed = db.admissions.claim(epoch=first.epoch, session_id='s')
     assert claimed.admission_id == head.admission_id

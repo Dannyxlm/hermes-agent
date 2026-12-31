@@ -59,6 +59,11 @@ def _bounded(records):
     return [r for r in records if id(r) not in drop]
 
 
+def records(state_meta, session_id) -> list:
+    """A read: every prompt record kept for *session_id*, oldest first."""
+    return _decode(state_meta.get(_key(session_id)))
+
+
 def _find(records, prompt_id):
     return next((r for r in records if r['prompt_id'] == prompt_id), None)
 

@@ -10,8 +10,8 @@ change 3): `/new` rebinds only the invoking view; A keeps its FIFO. Asserted:
   one pop is ONE ordered follow-up message (one sender, one setting), each follower still settled on
   its own receipt row;
 - another viewer still attached to A stays on A and sees A's completions;
-- ``restart``: the owner crashes after `/new`; A's in-flight turn is unknown and holds only A's
-  followers (B keeps working); discarding it releases them on A, exactly once.
+- ``restart``: the owner crashes after `/new`; the next owner settles A's in-flight turn interrupted and
+  A's followers run on A, exactly once, while B takes new work.
 """
 import asyncio
 from contextlib import closing
@@ -118,17 +118,9 @@ def test_new_session_never_absorbs_or_drops_earlier_queued_work(tmp_path, restar
         a, b = ids['a'], ids['b']
         async with websocket(home, desc) as ws, GatewayClient(ws) as client:
             a_snapshot = await client.rpc('session.resume', session_id=a)
-            lost = [r for r in a_snapshot['pending'] if r['status'] == 'unknown']
-            assert [r['input_id'] for r in lost] == ['A_HEAD'], a_snapshot['pending']
-            assert [r['input_id'] for r in a_snapshot['pending'] if r['status'] == 'queued'] == list(A_FOLLOWERS)
-            # A's unknown head pauses only A: B takes and finishes new work meanwhile.
+            assert not any(r['status'] == 'unknown' for r in a_snapshot['pending']), a_snapshot['pending']
             await client.rpc('session.resume', session_id=b)
             await client.rpc('prompt.submit', session_id=b, input_id='B_AFTER_RESTART', text='B_AFTER_RESTART')
-            await until(lambda: admissions()['B_AFTER_RESTART']['status'] == 'terminal')
-            assert all(admissions()[n]['status'] == 'queued' for n in A_FOLLOWERS)
-            assert not any(n in str(t) for sent in requests() for t in sent for n in A_FOLLOWERS)
-            await client.rpc('prompt.resolve_unknown', session_id=a, admission_id=lost[0]['admission_id'],
-                             execution_generation=lost[0]['execution_generation'])
             await until(lambda: all(r['status'] == 'terminal' for r in admissions().values()))
 
     try:

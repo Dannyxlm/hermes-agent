@@ -123,8 +123,9 @@ last event of that turn. Desktop translates both paths into its existing
 `pending_submissions` queue store.
 
 A turn that was `started` when its owning gateway died is recovered by the next owner
-as `unknown`: Hermes cannot prove which side effects happened, so it neither replays
-the input nor lets the queued turns behind it run. `prompt.resolve_unknown`
+as `unknown`: Hermes cannot prove which side effects happened, so it never replays the input.
+A message a person sent from an app or a messaging chat then settles by itself (see below). Any
+other lost turn holds the queued turns behind it until someone decides. `prompt.resolve_unknown`
 (`session:control`, params `session_id`, `admission_id`, `execution_generation`)
 acknowledges the loss: the row settles as `interrupted`, the session FIFO resumes and
 the follower runs exactly once. The generation must be the one stamped on the unknown
@@ -134,6 +135,20 @@ row is refused with `stale_generation`. Desktop shows such a row in the queue pa
 `/discard <admission_id>`. The lost input stays in the transcript for the user to resend; the
 discard closes it with a Hermes notice (like a failed turn), so it is never merged into the
 follower's model request.
+
+A message a person sent from an app (Desktop, web, phone, TUI, CLI chat) that an earlier owner lost settles
+`interrupted` at the next gateway start, and the messages queued behind it run
+(`gateway/session_unattended_unknown.py`). The settlement writes one `failed_turn` notice into the
+transcript: the request was interrupted, will not be run again, and may have partly run. A turn that
+died before its first transcript write gets the message's own row first. A turn whose finished reply was
+already saved gets no notice. Exceptions:
+
+- A clarify question that can still be answered stays open while nothing is queued behind it. Its answer,
+  or any other message, settles the turn first and then runs.
+- In a chat silent for more than 24 hours the queued messages are held, as after Stop, until the person
+  writes again or resumes the queue.
+- These still pause the queue: a turn fenced by the running owner, API turns, one-shot runs, `thread` tool
+  sends and updates, and messages from peer agents.
 
 A messaging user's own chat message (Telegram, Discord, Slack, WeChat, ...: a native envelope,
 not a hosted room dispatch) does not pause its chat. Its lost turn settles `interrupted` through
@@ -156,7 +171,7 @@ when the scheduler's own saved record matches its chat, admission and exact text
 proves nothing. A wake that has waited more than 24 hours behind any lost turn is cancelled at the next
 start instead of running late, and its delivery record ends as failed.
 
-A messaging user whose session is still paused this way (a lost Desktop, TUI or API turn on it) is told, through
+A messaging user whose session is still paused this way (for example by a lost API turn on it) is told, through
 the adapter's ordinary reply path, that the conversation is paused and how to get it moving
 again (`/discard` the lost turn, or `/reset` to start a fresh conversation). Because only the user can lift this pause, a later message is
 told again once 15 minutes have passed since the last notice; messages in between are admitted
@@ -211,7 +226,7 @@ queued when a route, transport, or authorization is unavailable. Restoring that
 configuration permits recovery on a later startup.
 
 An interrupted started admission becomes `unknown` and pauses its session's FIFO;
-its followers do not automatically run, except behind a person's chat message or an automation
+its followers do not automatically run, except behind a person's app or chat message or an automation
 delivery, which settle `interrupted` and let the followers run (see above). Legacy synthetic restart turns are excluded
 from sessions with canonical admission history, so they cannot race the durable
 queue or bypass an unknown pause. Completed inputs are not reinferred on restart.

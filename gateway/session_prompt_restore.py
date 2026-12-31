@@ -207,6 +207,18 @@ def _restored_answer(authority, session_id, prompt_id, *, kind, generation, prin
     return verdict, record
 
 
+def awaits_answer(store, session_id, generation, epoch) -> bool:
+    """Whether the lost turn of *generation* keeps a question the person can still answer, or an answer that was
+    taken but never admitted (an owner that died in between), which only that person's retry can repair."""
+    if ledger.restorable(store.state_meta, session_id, epoch=epoch, now=time.time(), lost_generations={generation}):
+        return True
+    return any(
+        record.get('execution_generation') == generation and record['state'] == ledger.ANSWERED
+        and record.get('delivery') == ledger.RESTORED and not record.get('skipped')
+        and not _admitted(store, session_id, record['prompt_id'], record.get('principal_id'))
+        for record in ledger.records(store.state_meta, session_id))
+
+
 def _release_unadmitted(authority, session_id, prompt_id, principal) -> bool:
     """Reopen *principal*'s restored answer unless its admission committed (True): ``submit`` can raise
     after the commit (its pending publish reads storage), and reopening then would let a second

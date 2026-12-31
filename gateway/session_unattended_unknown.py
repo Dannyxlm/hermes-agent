@@ -13,7 +13,12 @@ settles the same way, and that chat is told in place that the turn was stopped a
 paused FIFO there only looked dead: the one way out (``/discard``) was a command most chat users
 never learn, while every later message was saved and never answered (#164405, #166028). The person
 keeps the decision the fence protected: nothing re-runs, and they can send the request again.
-Desktop, TUI and API turns keep the pause, where Retry / Discard live beside the lost turn.
+
+A message a person sent from an app (Desktop, web, phone, TUI, CLI chat) that an earlier owner lost settles at boot
+the same way: the transcript every app replays holds the message and says it was interrupted. One that had asked
+a question still open settles when its answer, or any other message, is queued (``_awaits_answer``). A turn this owner
+itself fenced still pauses for its attached viewer's Discard, and so does whatever a program is waiting on (an API
+turn, a one-shot run, the ``thread`` tool's send, a thread update): that sender decides what happens to it.
 
 Such a row settles through the same fenced resolution a person's Discard uses
 (``admissions.resolve_unknown``): terminal ``interrupted``, never requeued or replayed, with a
@@ -51,14 +56,38 @@ def is_chat_message(row) -> bool:
     return 'native_text_v1' in payload and not str(row.get('request_id') or '').startswith('hosted:')
 
 
-def _self_settling_unknown(store, records):
-    """``(head row, notice)`` per lost execution that settles itself. Reads the scheduler's wake
-    records, so call it off the event loop."""
+def _awaits_answer(store, session_id, generation, epoch) -> bool:
+    """Whether the lost turn left a question the person can still answer (``gateway/session_prompt_restore.py``).
+    Settling the turn retires it, so it stays while nothing waits behind the turn; the answer itself, or any other
+    message, is queued input and lets the drain settle the turn first."""
+    from gateway.session_prompt_restore import awaits_answer
+    return (not any(r.status == 'queued' for r in store.admissions.list(session_id=session_id))
+            and awaits_answer(store, session_id, generation, epoch))
+
+
+def is_app_message(row) -> bool:
+    """True for a message a person sent from an app. Not a program's one-shot (``finite``), whose caller reads the
+    ending itself, nor a thread update, which its sweeper re-sends (``interrupted`` would read as delivered)."""
+    from gateway.session_operator import is_viewer_input
+    payload = row.get('payload') or {}
+    return (is_viewer_input(row) and not payload.get('finite') and not payload.get('unattended')
+            and not row['request_id'].startswith('thread_update:'))
+
+
+def _self_settling_unknown(store, records, epoch):
+    """``(row, notice)`` per lost execution that settles itself; the row is the chat message to answer when
+    there is one, else the head. Reads the scheduler's wake records, so call it off the event loop."""
     from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, LOST_CHAT_TURN_NOTICE
     from cron.session_delivery import admitted_wake
     from gateway.session_authority import admission_row
-    # Resolution settles the whole execution. Even a single Desktop/TUI/API message in a batch
-    # requires an explicit decision, regardless of which item came first.
+
+    def app_settles(row):
+        # A peer agent's forwarded message (a2a) looks like an app's; its peer is told ``unknown``.
+        session = store.sessions.get(row['target_session_id'])
+        return (row['owner_epoch'] != epoch and is_app_message(row) and (session is None or session.source != 'a2a')
+                and not _awaits_answer(store, row['target_session_id'], row['generation'], epoch))
+    # Resolution settles the whole execution. Even a single message in a batch that needs an explicit
+    # decision keeps it, regardless of which item came first.
     groups = {}
     for record in records:
         if record.status == 'unknown':
@@ -66,9 +95,23 @@ def _self_settling_unknown(store, records):
             row = admission_row(record)
             unattended = is_unattended(row) or admitted_wake(store.scope.profile_dir, record) is not None
             groups.setdefault(key, []).append((row, unattended))
-    return [(group[0][0], AUTOMATION_INTERRUPTED_NOTICE if all(unattended for _, unattended in group)
-             else LOST_CHAT_TURN_NOTICE)
-            for group in groups.values() if all(unattended or is_chat_message(row) for row, unattended in group)]
+    return [(next((row for row, unattended in group if not unattended and is_chat_message(row)), group[0][0]),
+             AUTOMATION_INTERRUPTED_NOTICE if all(unattended for _, unattended in group) else LOST_CHAT_TURN_NOTICE)
+            for group in groups.values()
+            if all(unattended or is_chat_message(row) or app_settles(row) for row, unattended in group)]
+
+
+def _hold_stale_queue(store, epoch, session_id) -> None:
+    """Settling a lost turn runs what is queued behind it. In a chat silent for longer than ``WAKE_EXPIRES_S`` (an
+    older version left it paused) those are old instructions: hold them, as a person's Stop does, until that person
+    resumes the queue or writes again."""
+    from cron.session_delivery import WAKE_EXPIRES_S
+    active = max(store.sessions.last_active(sid) or 0 for sid in {session_id, store.lineage.tip(session_id) or session_id})
+    queued = [r.request_id for r in store.admissions.list(session_id=session_id) if r.status == 'queued']
+    if queued and time.time() - active > WAKE_EXPIRES_S:
+        store.admissions.hold_queue(epoch=epoch, session_id=session_id, request_ids=queued)
+        logger.warning('Session %s: %d message(s) queued long ago behind a lost turn are held, not run',
+                       session_id, len(queued))
 
 
 def _drop_missed_wakes(store, epoch, session_ids) -> None:
@@ -94,8 +137,8 @@ def _drop_missed_wakes(store, epoch, session_ids) -> None:
 
 def settle_recovered_unattended(store, epoch) -> int:
     """Boot recovery, right after ``admissions.recover`` fenced lost turns ``unknown`` and before
-    any FIFO is scheduled: settle every unattended one and warn about each person's lost turn that
-    stays a barrier. A chat message settles later, in its drain, once its adapter is connected to
+    any FIFO is scheduled: settle every unattended one and every app message, and warn about each lost
+    turn that stays a barrier. A chat message settles later, in its drain, once its adapter is connected to
     tell the chat (``settle_unattended_unknown``). Synchronous; runs off the owner loop. *store* is
     the profile's storage interface handle."""
     from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
@@ -108,27 +151,37 @@ def settle_recovered_unattended(store, epoch) -> int:
     held = {hold['admission_id'] for hold in store.worker_executions.detached_holds(epoch=epoch)}
     held_executions = {(r.target_session_id, r.owner_epoch, r.generation) for r in records if r.admission_id in held}
     records = [r for r in records if (r.target_session_id, r.owner_epoch, r.generation) not in held_executions]
-    found = _self_settling_unknown(store, records)
-    unattended = [row for row, notice in found if notice == AUTOMATION_INTERRUPTED_NOTICE]
+    found = _self_settling_unknown(store, records, epoch)
+    ready = [(row, notice) for row, notice in found
+             if notice == AUTOMATION_INTERRUPTED_NOTICE or not is_chat_message(row)]
     executions = {(row['target_session_id'], row['owner_epoch'], row['generation']) for row, _notice in found}
     for record in records:
-        if (record.target_session_id, record.owner_epoch, record.generation) not in executions:
+        if (record.target_session_id, record.owner_epoch, record.generation) in executions:
+            continue
+        if _awaits_answer(store, record.target_session_id, record.generation, epoch):
+            logger.info('Session %s keeps its lost turn %s until its open question is answered or a message arrives',
+                        record.target_session_id, record.admission_id)
+        else:
             logger.warning('Session %s admission %s (profile=%s) remains unknown_execution; queued input is '
                            'blocked, not replayed. Use /discard (Slack: /hermes discard) to acknowledge the '
                            'lost turn, or /reset', record.target_session_id, record.admission_id,
                            store.scope.hermes_home_key)
     settled = 0
-    for row in unattended:
+    for row, notice in ready:
+        person = notice != AUTOMATION_INTERRUPTED_NOTICE
+        kind = 'app' if person else 'automation'
         try:
+            if person:
+                _hold_stale_queue(store, epoch, row['target_session_id'])
             store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
-                                             generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE)
+                                             generation=row['generation'], notice=notice, owner_settle=person)
         except AuthorityRefusal as exc:
-            logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
+            logger.warning('Lost %s admission %s left unknown: %s', kind, row['admission_id'], exc.reason)
             continue
         release_admission_media(store, row['admission_id'])
         settled += 1
-        logger.info('Lost automation admission %s on session %s settled interrupted (not replayed)',
-                    row['admission_id'], row['target_session_id'])
+        logger.info('Lost %s admission %s on session %s settled interrupted (not replayed)',
+                    kind, row['admission_id'], row['target_session_id'])
     return settled
 
 
@@ -245,8 +298,8 @@ async def unknown_admission_current(authority, ref) -> bool:
 async def settle_unattended_unknown(authority, ref) -> bool:
     """An ``unknown`` head (a turn lost across a restart, or fenced in this owner, e.g. a lost managed
     worker): settle the self-settling ones through the owner's resolution. True when any settled (here
-    or by a concurrent caller), so the drain re-reads its FIFO instead of pausing; a Desktop/TUI/API
-    turn's ``unknown`` row still pauses it.
+    or by a concurrent caller), so the drain re-reads its FIFO instead of pausing; an app message this
+    owner fenced, or a turn a program waits on, still pauses it.
 
     A chat message settles with ``owner_settle``: exactly one caller wins the transition (a concurrent
     recovery, drain or redelivered message gets ``stale_generation``), and only the winner tells the
@@ -254,21 +307,23 @@ async def settle_unattended_unknown(authority, ref) -> bool:
     (#164405, #166028)."""
     import asyncio
 
+    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE
     from gateway.session_persistence import authority_persistence
     from persistence.core.errors import AuthorityRefusal
     store = authority_persistence(authority)
     rows = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
     settled = False
-    for row, notice in await asyncio.to_thread(_self_settling_unknown, store, rows):
-        chat = is_chat_message(row) and not is_unattended(row)
+    for row, notice in await asyncio.to_thread(_self_settling_unknown, store, rows, authority.epoch):
+        person = notice != AUTOMATION_INTERRUPTED_NOTICE
+        chat = person and is_chat_message(row)
         try:
             # The single notice is scheduled from the shielded commit callback, with the committed
             # record, so cancelling this caller can never leave a settled turn with no notice.
             await authority.resolve_unknown_as_owner(
-                ref, row['admission_id'], row['generation'], notice=notice, owner_settle=chat,
+                ref, row['admission_id'], row['generation'], notice=notice, owner_settle=person,
                 on_commit=partial(_notify_committed, authority, ref, row, notice) if chat else None)
         except AuthorityRefusal as exc:
-            if chat and exc.reason == 'stale_generation':
+            if person and exc.reason == 'stale_generation':
                 settled = True  # another caller won this exact transition and owns its notice
                 continue
             logger.warning('Lost admission %s left unknown: %s', row['admission_id'], exc.reason)

@@ -92,7 +92,9 @@ async def test_two_home_restart_and_hot_reserve_keep_recovery_contract(tmp_path,
                     sid = ids[kind]
                     row, _ = authority.persistence.admissions.admit(epoch=authority.epoch,
                         principal_id=authority.sessions[sid].source.user_id,
-                        session_id=sid, request_id=kind, payload={'text': kind})
+                        session_id=sid, request_id=kind,
+                        # A one-shot stays ``unknown`` for its sender; a typed message would settle at boot.
+                        payload={'text': kind, **({'finite': True} if kind == 'unknown' else {})})
                     ids[kind + '_admission'] = row.admission_id
                     if kind != 'queued':
                         authority.persistence.admissions.claim(epoch=authority.epoch, session_id=sid)

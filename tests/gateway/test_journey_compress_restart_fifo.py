@@ -161,7 +161,7 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
                           compacting_requests=executed(compacting['text'][:12]))
             assert sum(r['model'] == 'summary' for r in peer.requests) == 1
             # Restart while the compacted turn is still in flight: nothing behind it may run. A
-            # graceful stop interrupts and settles it; a crash leaves it started (-> unknown).
+            # graceful stop interrupts and settles it; a crash leaves it started and the next owner settles it.
             if restart == 'graceful':
                 owner.send_signal(signal.SIGTERM)
             else:
@@ -176,21 +176,12 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
         sid = before['sid']
         async with websocket(home, desc) as ws:
             resumed = await call(ws, 'session.resume', session_id=sid)
-            unknown = [r for r in resumed['pending'] if r['status'] == 'unknown']
-            head = before['receipts'][before['compacting']['input_id']]
+            # Neither stop leaves a barrier: a graceful one settled the head itself, the next owner a crash's.
+            assert not any(r['status'] == 'unknown' for r in resumed['pending']), resumed['pending']
             # Either stop leaves every follower queued, untouched by the head's settlement.
             assert {before['stopped'][n] for n in FOLLOWERS} == {('queued', None)}, before['stopped']
-            if restart == 'crash':
-                # Started work that lost its owner is unknown and holds the FIFO; nothing ran yet.
-                assert [r['admission_id'] for r in unknown] == [head], resumed['pending']
-                assert [r['input_id'] for r in resumed['pending'] if r['status'] == 'queued'] == list(FOLLOWERS)
-                assert all(reached(name) == 0 for name in FOLLOWERS)
-            else:
+            if restart == 'graceful':
                 assert before['stopped'][before['compacting']['input_id']] == ('terminal', 'interrupted'), before['stopped']
-                assert not unknown, resumed['pending']
-            for lost in unknown:  # The documented operator step (/discard) for a turn lost in flight.
-                await call(ws, 'prompt.resolve_unknown', session_id=sid, admission_id=lost['admission_id'],
-                           execution_generation=lost['execution_generation'])
             await wait_rows(lambda: all(r['status'] == 'terminal' for r in admissions()))
             for input_id, admission_id in before['receipts'].items():
                 text = before['compacting']['text'] if input_id == before['compacting']['input_id'] else input_id
@@ -217,13 +208,13 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
             compacting['input_id'], [t[:80] for t in turns])
         # Lost input stays visible, but its explicit assistant boundary
         # prevents consecutive-user repair from resubmitting it with the batched followers.
-        from agent.turn_failure_copy import PARTIAL_FAILED_TURN_NOTICE
+        from agent.turn_failure_copy import LOST_CHAT_TURN_NOTICE
         from gateway.session_settlement_recovery import SHUTDOWN_INTERRUPT_NOTICE
         lost = [i for i, m in enumerate(messages) if m['role'] == 'user' and m.get('content') == before['compacting_wire_text']]
         assert len(lost) == 1
         boundary = messages[lost[0] + 1]
         assert boundary['role'] == 'assistant'
-        assert boundary['content'] == (SHUTDOWN_INTERRUPT_NOTICE if restart == 'graceful' else PARTIAL_FAILED_TURN_NOTICE)
+        assert boundary['content'] == (SHUTDOWN_INTERRUPT_NOTICE if restart == 'graceful' else LOST_CHAT_TURN_NOTICE)
         assert messages[-1] == {'role': 'user', 'content': BATCH}
         settled = admissions()
         assert {r['target_session_id'] for r in settled} == {sid}

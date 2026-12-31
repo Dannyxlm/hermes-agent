@@ -537,9 +537,12 @@ If the title is already in use by another session, an error is shown.
 
 ### Discard a Turn Lost in a Gateway Crash
 
-If the gateway stops in the middle of a turn, that turn's outcome is unknown and it is never replayed. It blocks
-the session until you acknowledge it. Interactive `hermes chat --resume <id>` lists it and accepts
-`/discard <admission_id>`. A scripted `hermes chat --resume <id> -q` refuses with exit code 3 and submits nothing.
+If the gateway stops in the middle of a turn, that turn's outcome is unknown and it is never replayed. After a
+restart, a message you typed in an app or a messaging chat is marked as interrupted in the conversation and the
+messages behind it run. Check what the interrupted turn did before you send it again.
+
+Other lost turns, such as a one-shot run or an API request, block the session until you acknowledge them.
+Interactive `hermes chat --resume <id>` lists them and accepts `/discard <admission_id>`. A scripted `hermes chat --resume <id> -q` refuses with exit code 3 and submits nothing.
 To clear it from a script:
 
 ```bash
