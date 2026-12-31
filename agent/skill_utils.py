@@ -37,6 +37,7 @@ EXCLUDED_SKILL_DIRS = frozenset((
     ".venv", "venv", "node_modules", "site-packages", "__pycache__",
     ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 ))
+_EXCLUDED_SKILL_DIRS_FOLDED = frozenset(d.casefold() for d in EXCLUDED_SKILL_DIRS)
 
 # Progressive-disclosure support dirs inside a skill package: loaded explicitly
 # via skill_view(skill, file_path=...), never scanned as standalone skills.
@@ -46,7 +47,7 @@ def is_excluded_skill_path(path, *, root: Optional[Path] = None) -> bool:
     """True if *path* should be skipped by skill scanners (VCS/dependency/cache
     dirs + support packages). Apply to every SKILL.md from a direct ``rglob``."""
     parts = PurePath(str(path)).parts
-    return any(part in EXCLUDED_SKILL_DIRS for part in parts) or is_skill_support_path(path, root=root)
+    return any(part.casefold() in _EXCLUDED_SKILL_DIRS_FOLDED for part in parts) or is_skill_support_path(path, root=root)
 
 
 def is_skill_support_path(path, *, root: Optional[Path] = None) -> bool:
@@ -1014,7 +1015,7 @@ def iter_skill_index_files(skills_dir: Path, *filenames: str, limit: int | None 
                 remaining -= 1
                 if stopping is not None and stopping():
                     return
-            if d in EXCLUDED_SKILL_DIRS or (has_skill_md and d in SKILL_SUPPORT_DIRS):
+            if d.casefold() in _EXCLUDED_SKILL_DIRS_FOLDED or (has_skill_md and d in SKILL_SUPPORT_DIRS):
                 continue
             child = os.path.join(root, d)
             if _is_dir_redirect(child):

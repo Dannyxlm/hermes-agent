@@ -1536,3 +1536,105 @@ class TestLookupReadsTheTreeFresh:
         assert fired
         legacy = sorted(Path(md).relative_to(root).as_posix() for skill_dir, md in candidates if skill_dir is None)
         assert legacy == expected
+
+
+class TestSkillViewArchiveAndLinkedFileContainment:
+    """Case-insensitive archive/backup exclusion for direct lookups and linked-file requests."""
+
+    @pytest.mark.parametrize("disabled", [False, True])
+    @pytest.mark.parametrize("excluded_rel", [
+        ".archive/20261229/ava/archived-skill",
+        ".ARCHIVE/20261229/ava/archived-skill",
+        ".curator_backups/20261229/archived-skill",
+        ".CURATOR_BACKUPS/20261229/archived-skill",
+    ])
+    def test_direct_excluded_dir_lookup_returns_neither_content_nor_path(
+        self, tmp_path, monkeypatch, disabled, excluded_rel,
+    ):
+        home = tmp_path / "hermes-home"
+        (home / "skills").mkdir(parents=True)
+        cfg = {"skills": {"disabled": ["archived-skill", excluded_rel]}} if disabled else {}
+        (home / "config.yaml").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        skills_tool_module.clear_skills_cache()
+
+        excluded_dir = home / "skills" / excluded_rel
+        excluded_dir.mkdir(parents=True)
+        (excluded_dir / "SKILL.md").write_text(
+            "---\nname: archived-skill\ndescription: Old.\n---\nARCHIVED_SECRET_PAYLOAD\n",
+            encoding="utf-8",
+        )
+        flat_md = home / "skills" / (excluded_rel + "-flat.md")
+        flat_md.write_text(
+            "---\nname: archived-flat\ndescription: Old flat.\n---\nARCHIVED_FLAT_SECRET\n",
+            encoding="utf-8",
+        )
+
+        for lookup in (excluded_rel, "archived-skill", excluded_rel + "-flat"):
+            result = json.loads(skill_view(lookup, preprocess=False))
+            assert result["success"] is False
+            assert "content" not in result
+            assert "path" not in result
+            assert "skill_dir" not in result
+            serialized = json.dumps(result)
+            assert "ARCHIVED_SECRET_PAYLOAD" not in serialized
+            assert "ARCHIVED_FLAT_SECRET" not in serialized
+
+    def test_linked_file_requests_and_listings_exclude_archives_case_insensitively(
+        self, tmp_path, monkeypatch,
+    ):
+        home = tmp_path / "hermes-home"
+        (home / "skills").mkdir(parents=True)
+        (home / "config.yaml").write_text("{}\n", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        skills_tool_module.clear_skills_cache()
+
+        skill_dir = _make_skill(home / "skills", "live-skill", body="LIVE BODY")
+        (skill_dir / "references").mkdir()
+        (skill_dir / "references" / "ok.md").write_text("SAFE REF\n", encoding="utf-8")
+        for sub in (".archive", ".ARCHIVE", ".curator_backups", ".CURATOR_BACKUPS"):
+            d = skill_dir / sub
+            d.mkdir(exist_ok=True)
+            (d / "old.md").write_text(f"SECRET_{sub}\n", encoding="utf-8")
+        for sub in (".archive", ".ARCHIVE"):
+            tdir = skill_dir / "templates" / sub
+            tdir.mkdir(parents=True, exist_ok=True)
+            (tdir / "hidden.md").write_text("HIDDEN TEMPLATE\n", encoding="utf-8")
+        try:
+            (skill_dir / "references" / "link-arch.md").symlink_to(skill_dir / ".archive" / "old.md")
+        except (OSError, NotImplementedError):
+            pass
+
+        main = json.loads(skill_view("live-skill", preprocess=False))
+        assert main["success"] is True
+        linked_str = json.dumps(main.get("linked_files") or {})
+        assert "references/ok.md" in linked_str
+        assert ".archive" not in linked_str.lower()
+        assert ".curator_backups" not in linked_str.lower()
+        assert "link-arch.md" not in linked_str
+
+        for bad_path in (
+            ".archive/old.md",
+            ".ARCHIVE/old.md",
+            ".curator_backups/old.md",
+            ".CURATOR_BACKUPS/old.md",
+            "templates/.archive/hidden.md",
+            "templates/.ARCHIVE/hidden.md",
+        ):
+            res = json.loads(skill_view("live-skill", file_path=bad_path, preprocess=False))
+            assert res["success"] is False, (bad_path, res)
+            assert "content" not in res
+            assert "SECRET_" not in json.dumps(res)
+            assert "HIDDEN TEMPLATE" not in json.dumps(res)
+
+        if (skill_dir / "references" / "link-arch.md").is_symlink():
+            sym_res = json.loads(skill_view("live-skill", file_path="references/link-arch.md", preprocess=False))
+            assert sym_res["success"] is False
+            assert "content" not in sym_res
+
+        missing = json.loads(skill_view("live-skill", file_path="references/nope.md", preprocess=False))
+        assert missing["success"] is False
+        avail_str = json.dumps(missing.get("available_files") or {})
+        assert "references/ok.md" in avail_str
+        assert ".archive" not in avail_str.lower()
+        assert ".curator_backups" not in avail_str.lower()

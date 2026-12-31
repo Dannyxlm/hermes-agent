@@ -23,9 +23,18 @@ from tools.registry import registry, tool_error
 from hermes_cli.config import cfg_get
 from agent import skill_utils as _skill_utils
 from agent.skill_utils import (
-    EXCLUDED_SKILL_DIRS as _EXCLUDED_SKILL_DIRS,
     SKILL_SUPPORT_DIRS as _SKILL_SUPPORT_DIRS,
     is_skill_support_path as _is_skill_support_path,
+)
+from tools.skills_tool_policy import (
+    _EXCLUDED_SKILL_DIRS_FOLDED,
+    _build_profile_containment_context,
+    _has_excluded_skill_dir_part,
+    _is_allowed_linked_file,
+    _is_allowed_skill_candidate,
+    _owning_search_dir,
+    _resolved_active_roots,
+    _should_disclose_disabled_skill_path,
 )
 from tools.skills_tool_setup import (
     SkillReadinessStatus, _build_setup_note, _capture_required_environment_variables,
@@ -34,8 +43,8 @@ from agent import skill_utils
 from tools import skill_revocation, skills_tool_plugin
 from tools.skills_tool_plugin import (
     MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, _INJECTION_PATTERNS, _fail, _json,
-    _mark_background_review_read, _preprocess_skill, _read_skill_text, _safe_frontmatter,
-    _serve_plugin_skill, _serve_skill_file, _truncate_description)
+    _mark_background_review_read, _preprocess_skill, _read_skill_text,
+    _serve_plugin_skill, _serve_skill_file, _truncate_description, _validate_plugin_skill_path)
 from tools.skills_tool_dedup import dedup_skill_view, reset_skill_view_dedup
 from tools.gateway_skills import list_gateway_skills, resolve_gateway_skill_view
 from tools.skill_provenance import is_background_review
@@ -94,7 +103,7 @@ def _walk_dir_tree_signature(
     skill_md_stamp: tuple[int, int, int, int] | None = None
     for entry in entries:
         entry_name = entry.name
-        if entry_name in _EXCLUDED_SKILL_DIRS:
+        if entry_name.casefold() in _EXCLUDED_SKILL_DIRS_FOLDED:
             continue
         with suppress(OSError):
             if entry_name == "SKILL.md":
@@ -293,6 +302,11 @@ skill_matches_environment = _skill_utils_delegate("skill_matches_environment")
 skill_matches_apps = _skill_utils_delegate("skill_matches_apps")
 _parse_frontmatter = _skill_utils_delegate("parse_frontmatter")
 _get_disabled_skill_names = _skill_utils_delegate("get_disabled_skill_names")
+
+
+def _safe_frontmatter(path: Path | None = None, *, content: str | None = None) -> dict[str, Any]:
+    """Delegate to ``skills_tool_plugin._safe_frontmatter`` with this module's parser."""
+    return skills_tool_plugin._safe_frontmatter(path, content=content, parse_fn=_parse_frontmatter)
 
 
 def check_skills_requirements() -> bool:
@@ -573,6 +587,9 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, skip_disabled,
         else None
     )
     category_roots = _category_search_dirs()
+    active_skills_dir = _skills_dir()
+    resolved_roots = _resolved_active_roots([d for _t, d in roots])
+    containment_ctx = _build_profile_containment_context(active_skills_dir)
     scanned = []
     for idx, (tier, scan_dir) in enumerate(roots):  # project dirs go through the quarantine chokepoint
         root_sig = root_sigs[idx] if (root_sigs is not None and tier != tier_project) else None
@@ -586,7 +603,15 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, skip_disabled,
             settled, found = True, 0  # the signature vouches for every row, so they hold until it changes
             _iter = _skill_utils.iter_project_skill_files if tier == tier_project else lambda d: _skill_utils.iter_skill_index_files(d, "SKILL.md")
             for skill_md in _iter(scan_dir):
-                if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
+                if _has_excluded_skill_dir_part(skill_md.parts):
+                    continue
+                try:
+                    resolved_md = skill_md.resolve(strict=True)
+                except (OSError, RuntimeError) as e:
+                    logger.debug("Failed to resolve skill file %s: %s", skill_md, e)
+                    settled = False
+                    continue
+                if _has_excluded_skill_dir_part(resolved_md.parts):
                     continue
                 found += 1
                 try:
@@ -595,7 +620,7 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, skip_disabled,
                     if not isinstance(description, str):  # memo-shared value: detach it
                         description = copy.deepcopy(description)
                     rows.append((
-                        skill_md, frontmatter,
+                        skill_md, resolved_md, frontmatter,
                         frontmatter.get("name", skill_md.parent.name)[:MAX_NAME_LENGTH],
                         _truncate_description(description),
                     ))
@@ -623,7 +648,12 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, skip_disabled,
                 root_keys = [k for k in list(_SKILLS_CACHE) if isinstance(k, tuple) and k and k[0] == "_root"]
                 for stale_key in root_keys[:-512]:
                     _SKILLS_CACHE.pop(stale_key, None)
-        for skill_md, frontmatter, name, description in rows:
+        for skill_md, resolved_md, frontmatter, name, description in rows:
+            if not _is_allowed_skill_candidate(
+                skill_md, scan_dir, resolved_roots, active_skills_dir,
+                resolved_md=resolved_md, containment_ctx=containment_ctx,
+            ):
+                continue
             scanned.append({
                 "name": name,
                 "description": description,
@@ -682,10 +712,18 @@ def skills_list(category: str | None = None, task_id: str | None = None) -> str:
         try:
             from hermes_cli.plugins import discover_plugins, get_plugin_manager
             discover_plugins()
-            for plugin_skill in get_plugin_manager().list_plugin_skill_metadata():
+            pm = get_plugin_manager()
+            active_skills_dir = _skills_dir()
+            for plugin_skill in pm.list_plugin_skill_metadata():
                 frontmatter = plugin_skill.pop("frontmatter", {})
                 if (not (skill_matches_platform(frontmatter) and skill_matches_environment(frontmatter)
                          and skill_matches_apps(frontmatter)) or _is_skill_disabled(plugin_skill["name"])):
+                    continue
+                skill_md = pm.find_plugin_skill(plugin_skill["name"])
+                namespace = plugin_skill["name"].partition(":")[0]
+                if skill_md is None or not _validate_plugin_skill_path(
+                    pm, plugin_skill["name"], namespace, skill_md, active_skills_dir=active_skills_dir,
+                )[0]:
                     continue
                 all_skills.append(plugin_skill)
         except Exception:
@@ -773,7 +811,9 @@ def _resolve_plugin_skill(name, file_path, task_id, preprocess):
             f"has been cleaned up — try again after the plugin is reloaded."), None
     if plugin_skill_md is not None:
         return _serve_plugin_skill(
-            plugin_skill_md, namespace, bare, file_path=file_path, preprocess=preprocess, session_id=task_id), None
+            plugin_skill_md, namespace, bare, file_path=file_path, preprocess=preprocess, session_id=task_id,
+            active_skills_dir=_skills_dir(), is_disabled_fn=_is_skill_disabled,
+            platform_match_fn=skill_matches_platform, parse_frontmatter_fn=_parse_frontmatter), None
     if available := pm.list_plugin_skills(namespace):  # plugin exists but this specific skill is missing
         return _fail(
             f"Skill '{bare}' not found in plugin '{namespace}'.",
@@ -850,22 +890,31 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
     from agent.skill_utils import iter_skill_index_files
     candidates: list[tuple[Optional[Path], Path]] = []
     seen_md: set = set()
+    active_skills_dir = _skills_dir()
+    resolved_roots = _resolved_active_roots(all_dirs)
+    containment_ctx = _build_profile_containment_context(active_skills_dir)
 
-    def _record(sd: Optional[Path], smd: Path) -> None:
-        key = smd
-        with suppress(Exception):
-            key = smd.resolve()
-        if key not in seen_md:
-            seen_md.add(key)
+    def _record(sd: Optional[Path], smd: Path, search_root: Path) -> None:
+        try:
+            resolved_md = smd.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return
+        if not _is_allowed_skill_candidate(
+            smd, search_root, resolved_roots, active_skills_dir,
+            resolved_md=resolved_md, containment_ctx=containment_ctx,
+        ):
+            return
+        if resolved_md not in seen_md:
+            seen_md.add(resolved_md)
             candidates.append((sd, smd))
 
     def _record_direct(direct_path: Path, search_root: Path) -> None:  # "mlops/axolotl" / "axolotl" or its flat .md sibling
         flat = direct_path.with_suffix(".md")
         if not _is_skill_support_path(direct_path) and direct_path.is_dir() and (direct_path / "SKILL.md").exists():
-            _record(direct_path, direct_path / "SKILL.md")
+            _record(direct_path, direct_path / "SKILL.md", search_root)
         elif (flat.exists() and not _is_skill_support_path(flat)
               and not _is_package_owned_markdown(flat, search_root)):
-            _record(None, flat)
+            _record(None, flat, search_root)
 
     for search_dir in all_dirs:
         for direct in filter(None, (name, local_category_name)):  # "p:x" with no plugin p → "p/x"
@@ -875,13 +924,13 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
         for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
             if (found_skill_md.parent.name == name
                     or _declared_skill_name(found_skill_md, name) == name):
-                _record(found_skill_md.parent, found_skill_md)
+                _record(found_skill_md.parent, found_skill_md, search_dir)
         # Legacy flat <name>.md anywhere under the dir. Markdown owned by an ancestor
         # directory skill loads through file_path and must not shadow a real skill.
         for found_md in _iter_legacy_flat_md(search_dir, f"{name}.md"):
             if (found_md.name != "SKILL.md" and not _is_skill_support_path(found_md)
                     and not _is_package_owned_markdown(found_md, search_dir)):
-                _record(None, found_md)
+                _record(None, found_md, search_dir)
     return candidates
 
 
@@ -897,13 +946,18 @@ def _skill_linked_files(skill_dir: Optional[Path]) -> dict:
     """references/templates/assets/scripts of a directory skill (empty groups dropped)."""
     if skill_dir is None:
         return {}
+    try:
+        resolved_root = skill_dir.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return {}
     files: dict = {}
     for sub, globs, recursive, files_only in _LINKED_FILE_SPECS:
         base = skill_dir / sub
         found = [
             f.relative_to(skill_dir).as_posix() for g in globs if base.exists()
             for f in (base.rglob(g) if recursive else base.glob(g))
-            if not files_only or f.is_file()]
+            if (not files_only or f.is_file())
+            and _is_allowed_linked_file(skill_dir, f, resolved_root=resolved_root)]
         if found:
             files[sub] = found
     return files
@@ -969,13 +1023,6 @@ def _skill_readiness(frontmatter: dict[str, Any], skill_name: str) -> tuple[dict
             setup_note = f"{setup_note} {backend.upper()}-backed skills need these requirements available inside the remote environment as well."
         extras["setup_note"] = setup_note
     return fields, extras
-
-
-def _owning_search_dir(skill_md: Path, all_dirs) -> Optional[Path]:
-    """Most specific search dir containing *skill_md*, compared lexically: a symlinked entry
-    belongs to the root that exposes it, not to the root its target lives in."""
-    owners = [Path(d) for d in all_dirs if skill_md.is_relative_to(d)]
-    return max(owners, key=lambda d: len(d.parts), default=None)
 
 
 def locate_skill(name: str, local_category_name: Optional[str], roots):
@@ -1104,7 +1151,11 @@ def skill_view(
         rel = _owned_relative(skill_dir, skill_md, all_dirs)
         if _is_skill_disabled(resolved_name, rel) and (_is_skill_disabled(resolved_name) or any(
                 e["path"] == skill_md and e["load_name"] == rel for e in _skill_catalog(skip_disabled=True, include_hidden=True))):
-            return _fail(f"Skill '{resolved_name}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk.")
+            extra = {"path": str(skill_md)} if _should_disclose_disabled_skill_path(skill_md, roots, active_skills_dir) else {}
+            return _fail(
+                f"Skill '{resolved_name}' is disabled. Enable it with `hermes skills` or inspect the files directly on disk.",
+                **extra,
+            )
         if file_path and skill_dir:
             return _serve_skill_file(
                 skill_dir, file_path, name, list_available=True, mark_read=True,

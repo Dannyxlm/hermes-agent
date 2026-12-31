@@ -199,3 +199,61 @@ def test_a_terminal_opened_before_the_source_registered_drops_the_token(monkeypa
     finally:
         env.cleanup()
         reg._reset_registry_for_tests()
+
+
+@pytest.mark.parametrize("builder", [
+    pytest.param(lambda: local._make_run_env({}), id="terminal"),
+    pytest.param(lambda: local.build_subprocess_env(scrub_secrets=True), id="background"),
+    pytest.param(lambda: local.hermes_subprocess_env(), id="helper"),
+    pytest.param(lambda: local.hermes_subprocess_env(inherit_credentials=True), id="inherit_credentials"),
+])
+@pytest.mark.usefixtures("child_env")
+def test_one_password_key_scrubbed_from_subprocess_env(monkeypatch, builder):
+    """ONE_PASSWORD_KEY and its numbered siblings are scrubbed alongside OP_SERVICE_ACCOUNT_TOKEN on every spawn path."""
+    monkeypatch.setenv("ONE_PASSWORD_KEY", "ops-secret-alias")
+    monkeypatch.setenv("ONE_PASSWORD_KEY_2", "ops-secret-alias-2")
+    monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN_2", "ops-token-2")
+    monkeypatch.setenv("MY_CUSTOM_VAR", "keep-me")
+
+    observed = observe_child(
+        builder(), ["ONE_PASSWORD_KEY", "ONE_PASSWORD_KEY_2", "OP_SERVICE_ACCOUNT_TOKEN_2", "MY_CUSTOM_VAR"],
+    )
+    assert observed["ONE_PASSWORD_KEY"] is None
+    assert observed["ONE_PASSWORD_KEY_2"] is None
+    assert observed["OP_SERVICE_ACCOUNT_TOKEN_2"] is None
+    assert observed["MY_CUSTOM_VAR"] == "keep-me"
+
+
+@pytest.mark.usefixtures("child_env")
+def test_one_password_key_stripped_in_live_terminal_and_refused_by_passthrough(monkeypatch, child_env):  # health: allow F811 -- pytest resolves the fixture by its parameter name
+    from terminal_backends import local_env_policy
+    from terminal_backends.env_passthrough import is_env_passthrough, register_env_passthrough
+    from tests.tools._child_env_fixtures import observe_terminal
+    from tools.code_execution_env import _scrub_child_env
+
+    monkeypatch.setenv("ONE_PASSWORD_KEY", "ops-secret-alias")
+    monkeypatch.setenv("ONE_PASSWORD_KEY_2", "ops-secret-alias-2")
+    monkeypatch.setenv("MY_CUSTOM_VAR", "keep-me")
+
+    assert local_env_policy._is_always_strip("ONE_PASSWORD_KEY")
+    assert local_env_policy._is_always_strip("one_password_key")
+    assert local_env_policy._is_always_strip("ONE_PASSWORD_KEY_2")
+    assert local_env_policy._is_always_strip("OP_SERVICE_ACCOUNT_TOKEN_2")
+    assert local_env_policy._is_provider_env_blocklisted("ONE_PASSWORD_KEY")
+    assert local_env_policy._is_provider_env_blocklisted("ONE_PASSWORD_KEY_2")
+
+    refused = register_env_passthrough(["ONE_PASSWORD_KEY", "ONE_PASSWORD_KEY_2", "MY_CUSTOM_VAR"])
+    assert "ONE_PASSWORD_KEY" in refused
+    assert "ONE_PASSWORD_KEY_2" in refused
+    assert not is_env_passthrough("ONE_PASSWORD_KEY")
+    assert not is_env_passthrough("ONE_PASSWORD_KEY_2")
+    scrubbed = _scrub_child_env({"ONE_PASSWORD_KEY": "ops-secret-alias", "ONE_PASSWORD_KEY_2": "ops-2", "PATH": "/usr/bin"})
+    assert "ONE_PASSWORD_KEY" not in scrubbed
+    assert "ONE_PASSWORD_KEY_2" not in scrubbed
+
+    env = local.LocalEnvironment(cwd=str(child_env), timeout=30)
+    try:
+        observed = observe_terminal(env, ["ONE_PASSWORD_KEY", "ONE_PASSWORD_KEY_2", "MY_CUSTOM_VAR"])
+    finally:
+        env.cleanup()
+    assert observed == {"ONE_PASSWORD_KEY": None, "ONE_PASSWORD_KEY_2": None, "MY_CUSTOM_VAR": "keep-me"}
