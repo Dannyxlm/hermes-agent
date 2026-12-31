@@ -28,7 +28,7 @@ from ..conversation._store.compression import _compression_lineage_on
 from ..conversation._store.launch_waits import (
     adopt_waits_on_conn, cancelled_follow_ups_on_conn, clear_stop_fence_on_conn, end_root_on_conn,
     link_continuation_on_conn, root_of_on_conn)
-from ._admission_owner import authorize_admission, close_discarded_turn
+from ._admission_owner import authorize_admission, close_discarded_turn, keep_lost_input
 from ._queue_hold import add_held, held_requests, inherit_hold, release_hold, resume_hold
 from ._runtime import (
     WAIT_PREFIX,
@@ -678,8 +678,10 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
             for member in members:
                 _store_result(conn, member, stored)
         # ``notice`` says the turn was interrupted: never beside a captured result this resolution commits.
-        close_discarded_turn(holder, conn, row, None if (
-            _captured is not None and row['owner_epoch'] == epoch) else notice)
+        closing = None if _captured is not None and row['owner_epoch'] == epoch else notice
+        if owner_settle and closing is not None:
+            closing = keep_lost_input(holder, conn, row, members, closing)
+        close_discarded_turn(holder, conn, row, closing)
         _retire_admission_workers(conn, row, row['owner_epoch'])
         for member in members:
             conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",

@@ -158,9 +158,9 @@ async def test_unknown_automation_settles_interrupted_and_fifo_moves_on(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('admit_head', [_person_head, _typed_wake_id_head, _unrecorded_wake_id_head],
-                         ids=['typed', 'typed_with_a_wakes_id', 'wake_id_without_a_record'])
-async def test_a_persons_unknown_turn_still_pauses_the_fifo(tmp_path, monkeypatch, caplog, admit_head):
+@pytest.mark.parametrize('admit_head', [_typed_wake_id_head, _unrecorded_wake_id_head],
+                         ids=['typed_with_a_wakes_id', 'wake_id_without_a_record'])
+async def test_a_one_shot_that_only_looks_like_a_wake_still_pauses_the_fifo(tmp_path, monkeypatch, caplog, admit_head):
     executed = []
     with caplog.at_level(logging.WARNING):
         store, authority, head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, admit_head)
@@ -182,8 +182,7 @@ async def test_a_persons_unknown_turn_still_pauses_the_fifo(tmp_path, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize('admit_head', [_wake_head, _person_head], ids=['behind_a_wake', 'behind_a_person'])
 async def test_a_wake_that_waited_days_behind_a_lost_turn_is_cancelled_not_run(tmp_path, monkeypatch, admit_head):
-    """Clearing the lost turn runs its queue: a recent wake still runs, a days-old one never does."""
-    from gateway.slash_commands_session import discard_lost_turns
+    """Settling the lost turn runs its queue: a recent wake still runs, a days-old one never does."""
     executed, wakes = [], {}
 
     async def head_then_wakes(authority, actor, ref):
@@ -197,10 +196,7 @@ async def test_a_wake_that_waited_days_behind_a_lost_turn_is_cancelled_not_run(t
     try:
         assert _statuses(authority.persistence)[wakes['old']] == ('terminal', 'cancelled')
         assert _statuses(authority.persistence)[wakes['recent']] == ('queued', None)
-        if admit_head is _person_head:
-            await discard_lost_turns(authority, 's')
-        else:
-            authority._schedule(SessionRef('p', 's'))
+        authority._schedule(SessionRef('p', 's'))
         live = authority.sessions['s']
         await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
         assert [text.rpartition('\n')[2] for text in executed] == ['recent', 'FOLLOWER']
@@ -275,7 +271,7 @@ async def test_messaging_pause_notice_names_discard_and_discard_resumes_the_fifo
     from gateway.session_ingress import pause_notice
     from gateway.slash_commands_session import discard_lost_turns
     executed = []
-    store, authority, head_id, _follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _person_head)
+    store, authority, head_id, _follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _typed_wake_id_head)
     try:
         notice = pause_notice(authority, SessionRef('p', 's'), 'unknown_execution')
         assert '/discard' in notice and 'restarted' in notice, notice

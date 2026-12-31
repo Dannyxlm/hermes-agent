@@ -176,13 +176,17 @@ def test_automatic_worker_rotation_retains_retry_identity_and_fifo(tmp_path, end
                     resumed = await rpc(ws, 'session.resume', session_id=replay_params['session_id'])
                     assert 'result' in resumed, resumed
                     retried = await rpc(ws, 'prompt.submit', **replay_params)
-                    assert retried.get('result', {}).get('status') == 'unknown', retried
-                    pending = rows("SELECT request_id,target_session_id,status FROM session_admissions WHERE status!='terminal'")
-                    assert pending == [
-                        {'request_id': replay_params['input_id'], 'target_session_id': replay_params['session_id'], 'status': 'unknown'},
-                        {'request_id': 'follower', 'target_session_id': replay_params['session_id'], 'status': 'queued'}]
-                    assert len(peer.requests) == requests_before
-                    print(json.dumps({'restart_pending': pending, 'inference_requests': requests_before}))
+                    ending_read = {k: retried.get('result', {}).get(k) for k in ('status', 'outcome')}
+                    assert ending_read == {'status': 'terminal', 'outcome': 'interrupted'}, retried
+                    # The lost turn settled by itself, so the message behind it runs; the lost one never runs again.
+                    await async_wait_until(lambda: rows("SELECT status FROM session_admissions WHERE request_id='follower'")[0][
+                        'status'] == 'terminal', timeout=120, interval=.03, what='follower terminal')
+                    assert rows("SELECT target_session_id,outcome FROM session_admissions WHERE request_id='follower'") == [
+                        {'target_session_id': replay_params['session_id'], 'outcome': 'completed'}]
+                    assert rows("SELECT status FROM session_admissions WHERE status!='terminal'") == []
+                    asked = [next(str(m['content']) for m in reversed(r['messages']) if m['role'] == 'user')
+                             for r in peer.requests[requests_before:] if r['model'] == 'original']
+                    assert asked and all('FOLLOWER' in text and replay_params['text'] not in text for text in asked), asked
 
             with daemon(root, home, env, barrier=False) as (_, desc):
                 asyncio.run(recovered(desc))

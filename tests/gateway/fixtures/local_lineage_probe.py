@@ -52,7 +52,7 @@ def probe(tmp_path):
                 await terminal('warm-' + name)
             await rpc(ws, 'prompt.submit', session_id=sessions['unknown'], input_id='started', text='BLOCK_STARTED')
             assert await asyncio.to_thread(peer.blocked.wait, 20)
-            await rpc(ws, 'prompt.submit', session_id=sessions['unknown'], input_id='follower', text='NEVER_REPLAY')
+            await rpc(ws, 'prompt.submit', session_id=sessions['unknown'], input_id='follower', text='RELEASED_FOLLOWER')
             await rpc(ws, 'prompt.submit', session_id=sessions['reset'], input_id='reset', text='RECOVER_RESET')
             await rpc(ws, 'prompt.submit', session_id=sessions['tampered'], input_id='tampered', text='TAMPERED_QUEUE')
             await ws.send(json.dumps({'id': 'crash', 'method': 'prompt.submit', 'params': {
@@ -91,7 +91,8 @@ def probe(tmp_path):
                                   text='RECOVER_' + name.upper())
                 assert retry['result']['status'] == 'terminal', retry
             unknown = await rpc(ws, 'session.resume', session_id=sessions['unknown'])
-            assert [p['status'] for p in unknown['result']['pending']] == ['unknown', 'queued'], unknown
+            assert not any(p['status'] == 'unknown' for p in unknown['result']['pending']), unknown
+            await terminal('follower')
             # A rewritten profile_id no longer hashes to the session id: refused as corrupt.
             for name, reason in [('tampered', 'storage_unavailable'), ('fork', 'storage_unavailable')]:
                 refusal = await rpc(ws, 'session.resume', session_id=sessions[name])
@@ -138,14 +139,14 @@ def probe(tmp_path):
             with daemon(root, home, env, barrier=False) as (proc, desc):
                 pids.append(proc.pid); epochs.append(desc['authority_epoch'])
                 asyncio.run(recovered(desc))
-                assert db_rows() == {'warm-safe': 'terminal', 'warm-reset': 'terminal', 'started': 'unknown',
-                                     'follower': 'queued', 'reset': 'terminal', 'tampered': 'queued', 'fork': 'queued', 'safe': 'terminal'}
+                assert db_rows() == {'warm-safe': 'terminal', 'warm-reset': 'terminal', 'started': 'terminal',
+                                     'follower': 'terminal', 'reset': 'terminal', 'tampered': 'queued', 'fork': 'queued', 'safe': 'terminal'}
         assert all(route_targets[name] == targets[name] for name in ('safe', 'reset', 'unknown')), route_targets
         assert all(targets[name] != sessions[name] for name in ('safe', 'reset', 'unknown')), targets
         raw_texts = [next((m.get('content') for m in reversed(r['messages']) if m['role'] == 'user'), '') for r in peer.requests]
         # The production restart note may precede the newly admitted text; retain it in the receipt.
         texts = [text.rsplit('\n\n', 1)[-1] for text in raw_texts]
-        assert sorted(texts) == sorted(['WARM_HISTORY', 'RESET_OLD', 'BLOCK_STARTED', 'RECOVER_SAFE', 'RECOVER_RESET']), texts
+        assert sorted(texts) == sorted(['WARM_HISTORY', 'RESET_OLD', 'BLOCK_STARTED', 'RECOVER_SAFE', 'RECOVER_RESET', 'RELEASED_FOLLOWER']), texts
         for name in ('safe', 'reset'):
             request = next(r for r in peer.requests if any(isinstance(m.get('content'), str) and m['content'].endswith('RECOVER_' + name.upper()) for m in r['messages']))
             assert request['model'] == params[name]['model'] and not request.get('tools')

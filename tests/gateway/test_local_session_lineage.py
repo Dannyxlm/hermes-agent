@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from tests.fixtures.storage_holder import policy_key, raw_holder
-from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_read import session_row, transcript_rows
 from tests.fixtures.storage_seed import seed_session
 
 
@@ -107,10 +107,11 @@ async def test_local_lineage_transitions_preserve_owner_or_roll_back(tmp_path, m
     compress(reset.session_id, 'compressed-again')
     fourth = runner()
     restarted = await initialize_session_authority(fourth, profile_id='fixture', instance_id='fourth')
-    assert restarted.persistence.admissions.get(admission_id=claimed.admission_id).status == 'unknown'
-    with pytest.raises(AuthorityRefusal, match='unknown_execution'):
-        restarted.persistence.admissions.claim(epoch=restarted.epoch, session_id=ref.session_id)
-    assert len(restarted.persistence.admissions.list(session_id=ref.session_id)) == 1
+    settled = restarted.persistence.admissions.get(admission_id=claimed.admission_id)
+    assert (settled.status, settled.outcome) == ('terminal', 'interrupted')
+    assert restarted.persistence.admissions.list(session_id=ref.session_id) == []
+    # Its message and the notice are on the newest physical transcript, not on the closed logical root.
+    assert [m['role'] for m in transcript_rows(restarted.persistence, 'compressed-again')][-2:] == ['user', 'assistant']
     receipt = json.loads(db.state_meta.get(policy_key(ref.session_id)))
     db.state_meta.set(policy_key(ref.session_id), json.dumps(dict(receipt, profile_id='foreign')))
     with pytest.raises(AuthorityRefusal, match='storage_unavailable'):

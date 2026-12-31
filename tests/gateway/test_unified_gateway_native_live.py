@@ -441,7 +441,7 @@ def test_native_owner_hard_kill_recovers_queued_admission_once(harness):
             await asyncio.to_thread(wait_status, home, 'warm', 'terminal')
             await ok(ws, 'prompt.submit', session_id=sessions['blocked'], input_id='started', text='BLOCK_STARTED')
             assert await asyncio.to_thread(peer.blocked.wait, 30)
-            await ok(ws, 'prompt.submit', session_id=sessions['blocked'], input_id='follower', text='NEVER_REPLAY')
+            await ok(ws, 'prompt.submit', session_id=sessions['blocked'], input_id='follower', text='RELEASED_FOLLOWER')
             # The fixture daemon holds only scheduling for this text; the admission is committed.
             queued = await ok(ws, 'prompt.submit', session_id=sessions['safe'], input_id='queued', text='SAFE_QUEUE')
             assert queued['status'] == 'queued', queued
@@ -449,14 +449,14 @@ def test_native_owner_hard_kill_recovers_queued_admission_once(harness):
 
     async def after_restart(desc):
         await asyncio.to_thread(wait_status, home, 'queued', 'terminal', 60)
-        rows = admissions(home)
-        assert rows['started'] == 'unknown' and rows['follower'] == 'queued', rows
+        await asyncio.to_thread(wait_status, home, 'follower', 'terminal', 60)
+        assert admissions(home)['started'] == 'terminal', admissions(home)
         async with websocket(home, desc) as ws:
             resumed = await ok(ws, 'session.resume', session_id=sessions['safe'])
             history = json.dumps(resumed['messages'])
             assert 'NATIVE_ACK_WARM' in history and 'NATIVE_ACK_SAFE_QUEUE' in history, resumed
             paused = await ok(ws, 'session.resume', session_id=sessions['blocked'])
-            assert any(p['status'] == 'unknown' for p in paused['pending']), paused
+            assert paused['pending'] == [], paused
 
     with daemon(home, env, 'first.log', fixture='api_recovery_daemon.py') as (owner, desc, _):
         pids.append(owner.pid); epochs.append(desc['authority_epoch'])
@@ -471,7 +471,7 @@ def test_native_owner_hard_kill_recovers_queued_admission_once(harness):
             assert planned_stop(home, owner, desc) == 0
     texts = [r['text'] for r in peer.requests]
     assert texts.count('SAFE_QUEUE') == 1 and texts.count('BLOCK_STARTED') == 1, texts
-    assert 'NEVER_REPLAY' not in texts, texts
+    assert texts.count('RELEASED_FOLLOWER') == 1, texts
     assert epochs == sorted(set(epochs)) and len(set(pids)) == 3, (pids, epochs)
     print(json.dumps({'pids': pids, 'epochs': epochs, 'inference_texts': texts, 'rows': admissions(home)}))
 

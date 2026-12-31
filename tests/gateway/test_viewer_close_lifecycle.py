@@ -522,7 +522,7 @@ async def _hard_killed_mid_turn(tmp_path, monkeypatch):
     db, authority, _calls = await _owner(tmp_path, monkeypatch)
     viewer, subscription = await _open(db, authority, tmp_path)
     db.admissions.admit(epoch=authority.epoch, principal_id='native', session_id='chat',
-                        request_id='r1', payload={'text': 'mid-turn'})
+                        request_id='r1', payload={'text': 'mid-turn', 'finite': True})
     row = db.admissions.claim(epoch=authority.epoch, session_id='chat')
     assert row.status == 'started'
     await _call(viewer, 'session.detach', session_id='chat', subscription_id=subscription, end_reason='cli_close')

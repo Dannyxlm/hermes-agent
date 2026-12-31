@@ -15,8 +15,8 @@ STOPPED = 'interrupted before Hermes finished it'
 @asynccontextmanager
 async def _crashed_chat(tmp_path, monkeypatch, chats=('42',), send=None, viewer_batch=False):
     """A Telegram chat (or several) whose first message was running when the owner died, a second queued
-    behind it: ``(runner, booted authority, {chat: (lost, follower)}, sent)``. ``viewer_batch``: a Desktop
-    viewer's message ran in the same lost execution, so it needs a person's decision and never settles."""
+    behind it: ``(runner, booted authority, {chat: (lost, follower)}, sent)``. ``viewer_batch``: a program's
+    one-shot ran in the same lost execution, so it waits for that sender's decision and never settles."""
     from types import SimpleNamespace
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.base import SendResult
@@ -59,7 +59,7 @@ async def _crashed_chat(tmp_path, monkeypatch, chats=('42',), send=None, viewer_
                     from gateway.session_contract import SessionActor, Submission
                     viewer = SessionActor('desktop-viewer', dead.profile_id, frozenset({'session:submit'}), 'viewer')
                     await dead.submit(viewer, Submission(request_id=f'viewer {chat}', ref=admitted[0].ref,
-                                                         payload={'text': 'and pick a window seat'}, intent='queue'))
+                                                         payload={'text': 'and pick a window seat', 'finite': True}, intent='queue'))
                     batch = tuple(row.admission_id for row in dead.persistence.admissions.list(
                         session_id=admitted[0].ref.session_id) if row.request_id == f'viewer {chat}')
             # Running when the process died.
@@ -139,7 +139,7 @@ async def test_boot_rechecks_a_lost_turn_after_another_pass(tmp_path, monkeypatc
     """Deterministic order for the race above (#173715): pass B reads the lost turn ``unknown`` on the loop,
     then parks before the settle's own SQLite re-read while pass A runs to completion. A settled the chat
     turn: B's re-read finds nothing unknown and B must report ``ready`` and schedule the queue, not a
-    stale ``unknown_execution``. A Desktop viewer's message in the same lost execution: nothing settles it,
+    stale ``unknown_execution``. A program's one-shot in the same lost execution: nothing settles it,
     so both passes keep the queue paused."""
     import threading
     from gateway.run_runtime import recover_profile_native_sessions
