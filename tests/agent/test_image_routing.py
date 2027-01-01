@@ -335,7 +335,7 @@ class TestFormatCompatibility:
     HTTP 400 'Could not process image' for AVIF/HEIC/BMP/TIFF/ICO/SVG.
 
     We transcode anything outside the universal-safe set (PNG/JPEG/GIF/WEBP)
-    to PNG with Pillow before declaring media_type so the provider call
+    to PNG (JPEG for a photo too large as PNG) with Pillow before declaring media_type so the provider call
     actually succeeds. Regression coverage for the user-reported Discord
     'Could not process image' HTTP 400 (issue #25935).
     """
@@ -400,6 +400,119 @@ class TestFormatCompatibility:
 
         assert skipped == [str(img_link)]
         assert all(part.get("type") != "image_url" for part in parts)
+
+
+# ─── Transcoded photos stay under provider size limits ───────────────────────
+
+
+def _synthetic_photo(width: int, height: int):
+    """Smooth colour fields plus sensor-like grain: PNG cannot compress it, a photo codec can."""
+    from PIL import Image, ImageChops
+
+    grain = Image.merge("RGB", [Image.effect_noise((width, height), 14) for _ in range(3)])
+    scene = Image.merge("RGB", [Image.linear_gradient("L").rotate(90 * i).resize((width, height)) for i in range(3)])
+    return ImageChops.add(scene, grain, scale=1, offset=-128)
+
+
+def _write_heic(path: Path, image, **options) -> Path:
+    pillow_heif = pytest.importorskip("pillow_heif")
+    pillow_heif.register_heif_opener()
+    image.save(path, format="HEIF", quality=60, **options)
+    return path
+
+
+def _decoded(url: str):
+    import io
+
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
+    image.load()
+    return image
+
+
+class TestTranscodedPhotoSize:
+    """A HEIC photo re-encoded as PNG outgrew the provider's per-image limit, so every turn that
+    rebuilt the request from history was rejected, shrunk and sent again."""
+
+    def test_large_heic_photo_needs_no_reactive_shrink(self, tmp_path: Path):
+        from PIL import ImageCms
+
+        from agent.conversation_compression_image_shrink import try_shrink_image_parts_in_messages
+        from agent.image_routing import _file_to_data_url
+
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        path = _write_heic(tmp_path / "photo.heic", _synthetic_photo(2400, 1800), icc_profile=profile)
+        url = _file_to_data_url(path)
+        assert url is not None and url.startswith("data:image/jpeg;base64,")
+        message = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}
+        assert try_shrink_image_parts_in_messages([message]) is False
+        image = _decoded(url)
+        assert image.size == (2400, 1800)
+        assert image.info["icc_profile"] == profile
+        # History replay re-encodes the file on every request: different bytes would break the prompt cache.
+        assert _file_to_data_url(path) == url
+
+    def test_screenshot_stays_lossless(self, tmp_path: Path):
+        from PIL import Image, ImageChops, ImageDraw
+
+        from agent.image_routing import _file_to_data_url
+
+        shot = Image.new("RGB", (2400, 1800), "white")
+        draw = ImageDraw.Draw(shot)
+        for y in range(0, 1800, 20):
+            draw.text((10, y), f"line {y}: the quick brown fox jumps over the lazy dog", fill=(200, 0, 0))
+        path = tmp_path / "shot.bmp"  # ~13 MB on disk, small as PNG
+        shot.save(path)
+        url = _file_to_data_url(path)
+        assert url is not None and url.startswith("data:image/png;base64,")
+        assert ImageChops.difference(_decoded(url), shot).getbbox() is None
+
+    def test_visible_transparency_survives_over_the_ceiling(self, tmp_path: Path):
+        from PIL import Image
+
+        from agent.image_routing import _file_to_data_url
+
+        photo = _synthetic_photo(1600, 1200)
+        photo.putalpha(Image.linear_gradient("L").resize(photo.size))
+        path = tmp_path / "cutout.tiff"
+        photo.save(path)
+        url = _file_to_data_url(path)
+        assert url is not None and url.startswith("data:image/png;base64,")
+        assert _decoded(url).getchannel("A").getextrema() == (0, 255)
+
+    @pytest.mark.parametrize("fmt", ["HEIF", "TIFF", "AVIF"])
+    def test_rotated_photo_arrives_upright(self, tmp_path: Path, fmt: str):
+        from PIL import Image, features
+
+        from agent.image_routing import _file_to_data_url
+
+        if fmt == "AVIF" and not features.check("avif"):
+            pytest.skip("Pillow built without AVIF")
+        pytest.importorskip("pillow_heif").register_heif_opener()
+        stored = Image.new("RGB", (64, 32), "blue")
+        stored.paste("red", (0, 0, 32, 32))  # left half; orientation 6 displays it on top
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        path = tmp_path / f"rotated.{fmt.lower()}"
+        stored.save(path, format=fmt, exif=exif.tobytes())
+        url = _file_to_data_url(path)
+        assert url is not None
+        image = _decoded(url).convert("RGB")
+        assert image.size == (32, 64)
+        top, bottom = image.getpixel((16, 8)), image.getpixel((16, 56))
+        assert top[0] > 200 and top[2] < 60 and bottom[2] > 200 and bottom[0] < 60
+
+    def test_cmyk_scan_becomes_rgb_without_its_cmyk_profile(self, tmp_path: Path):
+        from agent.image_routing import _file_to_data_url
+
+        path = tmp_path / "scan.tiff"
+        _synthetic_photo(1600, 1200).convert("CMYK").save(path, icc_profile=b"cmyk-profile")
+        url = _file_to_data_url(path)
+        assert url is not None and url.startswith("data:image/jpeg;base64,")
+        image = _decoded(url)
+        assert image.mode == "RGB"
+        assert "icc_profile" not in image.info
 
 
 # ─── vision alias for custom providers ──────────────────────────────────────
