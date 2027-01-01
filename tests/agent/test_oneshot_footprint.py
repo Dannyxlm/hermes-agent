@@ -27,8 +27,8 @@ def test_oneshot_skills_prompt_drops_authoring_coaching(oneshot, interactive_pro
     stays. The interactive prompt for the same skills dir is the control."""
     prompt = build_skills_system_prompt(available_tools={"skill_view", "skills_list"}, skills_dir_override=_skills_dir(tmp_path))
     assert "demo-skill" in prompt and "skill_view" in prompt
-    assert "skill_manage" not in prompt and "offer to save as a skill" not in prompt
-    assert "skill_manage" in interactive_prompt and "offer to save as a skill" in interactive_prompt
+    assert "skill_manage" not in prompt and "fix that line" not in prompt
+    assert "skill_manage" in interactive_prompt and "fix that line" in interactive_prompt
 
 
 def _skills_dir(tmp_path):
@@ -103,7 +103,7 @@ def test_gateway_owned_oneshot_session_keeps_skill_manage_and_takes_its_prompt_f
 
     names, prompt = shape("oneshot")
     assert "skill_manage" in names
-    assert prompt.startswith(oneshot_footprint.ONESHOT_SKILLS_LOAD_GUIDANCE) and "offer to save as a skill" not in prompt
+    assert prompt.startswith(oneshot_footprint.ONESHOT_SKILLS_LOAD_GUIDANCE) and "fix that line" not in prompt
 
     interactive = build_skills_system_prompt(available_tools={"skill_view", "skills_list", "skill_manage"},
                                              skills_dir_override=skills)

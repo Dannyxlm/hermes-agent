@@ -467,6 +467,7 @@ Certain tools are blocked for subagents even when the parent has them:
 - `delegate_task` — blocked for leaf subagents (the default). A child above the leaf depth keeps it when `max_spawn_depth` is 2 or more — see [Depth Limit and Nested Orchestration](#depth-limit-and-nested-orchestration) below.
 - `clarify` — subagents cannot interact with the user
 - `memory` — no writes to shared persistent memory
+- `skill_manage` — subagents read skills and report what they learned; the parent decides what to save
 - `send_message` — no cross-platform side effects
 - `cronjob_manage` — no scheduling more work in the parent's name
 - `desktop_project` — no changing the parent session's working directory

@@ -16,6 +16,7 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
         "delegate_task",  # no recursive delegation
         "clarify",  # no user interaction
         "memory",  # no writes to shared MEMORY.md
+        "skill_manage",  # a child reports what it learned; the parent decides what a skill keeps
         "send_message",  # no cross-platform side effects
         "cronjob_manage",  # no scheduling more work in the parent's name
         "thread",  # no opening or messaging the user's chats from an isolated child

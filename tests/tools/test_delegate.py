@@ -125,6 +125,9 @@ class TestStripBlockedTools(unittest.TestCase):
         names = {item["function"]["name"] for item in definitions}
         self.assertTrue(names & {"terminal", "read_file", "web_search"})
         self.assertTrue(DELEGATE_BLOCKED_TOOLS.isdisjoint(names))
+        # A child reads skills but never writes one: the parent decides what a skill keeps.
+        self.assertIn("skill_view", names)
+        self.assertNotIn("skill_manage", names)
 
     def test_orchestrator_composite_regains_only_delegate_task(self):
         from tools import schemas as tool_schemas

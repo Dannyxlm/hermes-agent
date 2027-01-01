@@ -1267,11 +1267,13 @@ def _repair_prompts_pin_names(record) -> list[str] | None:
 def _repair_prompts_lacks_skill_safety(record) -> bool:
     # Only the skill_manage guidance is a reliable marker: <available_skills> is legitimately absent when no
     # skills are installed, but the guidance is emitted whenever skill_manage is. A prompt stored before the
-    # Skill Safety Rule moved to compaction carries that heading, under whichever opening line it was built with.
+    # Skill Safety Rule moved to compaction carries that heading, under whichever opening line it was built with;
+    # one stored between that move and 2027-01-01 carries the earlier guidance sentence.
     from agent.context_compressor_tail import SKILL_SAFETY_HEADING
     from agent.prompt_builder import SKILLS_GUIDANCE
     prompt = (record.system_prompt or "").strip()
-    return bool(prompt and SKILLS_GUIDANCE not in prompt and SKILL_SAFETY_HEADING not in prompt)
+    markers = (SKILLS_GUIDANCE, "When you work out a non-trivial workflow, record it with skill_manage", SKILL_SAFETY_HEADING)
+    return bool(prompt and not any(marker in prompt for marker in markers))
 
 
 def _cmd_repair_prompts(args, *, persistence=None):
