@@ -104,3 +104,55 @@ def test_same_account_alias_adopts_only_a_newer_singleton(home, monkeypatch):
                  {"access_token": alias_at, "refresh_token": "rt-alias", "last_refresh": _iso(now - 60)})
     synced = load_pool("openai-codex")._sync_entry_from_auth_store(alias)
     assert (synced.access_token, synced.refresh_token) == (fresh_at, "rt-fresh")
+
+
+def _single_use_endpoint(monkeypatch, *valid: str) -> list:
+    """A token endpoint where a refresh token redeems once; returns the rejected replays."""
+    live, replayed = set(valid), []
+
+    def fake(access_token, refresh_token, **_kwargs):
+        if refresh_token not in live:
+            replayed.append(refresh_token)
+            raise auth_mod.AuthError("refresh token already consumed", provider="openai-codex",
+                                     code="refresh_token_reused", relogin_required=True)
+        live.discard(refresh_token)
+        minted = f"{refresh_token}+"
+        live.add(minted)
+        return {"access_token": _jwt("acct-A", "user-A", time.time() + 10 * 86400),
+                "refresh_token": minted, "last_refresh": _iso(time.time())}
+
+    monkeypatch.setattr(auth_mod, "refresh_codex_oauth_pure", fake)
+    return replayed
+
+
+def test_alias_that_spends_the_singleton_token_leaves_the_login_usable(home, monkeypatch):
+    """An alias adopts the singleton's newer pair and then spends it. The singleton must receive the
+    replacement, or its own next refresh replays the consumed token and the login is wiped."""
+    now = time.time()
+    _write_store(home, {"access_token": _jwt("acct-A", "user-A", now + 3600), "refresh_token": "rt-A"}, _iso(now - 3600),
+                 {"access_token": _jwt("acct-A", "user-A", now + 60), "refresh_token": "rt-old",
+                  "last_refresh": _iso(now - 7200)})
+    replayed = _single_use_endpoint(monkeypatch, "rt-A")
+
+    assert load_pool("openai-codex").try_refresh_matching(credential_id="manual") is not None
+    # Days later the seeded row and the direct resolver renew the same login.
+    assert load_pool("openai-codex").try_refresh_matching(credential_id="seeded") is not None
+    creds = auth_mod.resolve_codex_runtime_credentials(force_refresh=True)
+
+    assert replayed == []
+    assert creds["source"] == "hermes-auth-store"
+
+
+def test_same_principal_with_its_own_grant_does_not_replace_the_singleton(home, monkeypatch):
+    """Two sign-ins of one account hold separate grants: renewing one says nothing about the other."""
+    now = time.time()
+    singleton = {"access_token": _jwt("acct-A", "user-A", now + 3600), "refresh_token": "rt-A"}
+    _write_store(home, singleton, _iso(now - 7200),
+                 {"access_token": _jwt("acct-A", "user-A", now + 60), "refresh_token": "rt-own",
+                  "last_refresh": _iso(now - 3600)})
+    _single_use_endpoint(monkeypatch, "rt-A", "rt-own")
+
+    assert load_pool("openai-codex").try_refresh_matching(credential_id="manual") is not None
+
+    on_disk = json.loads((home / "auth.json").read_text(encoding="utf-8"))
+    assert on_disk["providers"]["openai-codex"]["tokens"] == singleton
