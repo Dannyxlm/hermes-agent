@@ -488,7 +488,8 @@ def test_marked_home_config_yaml_puts_no_variable_into_a_host_process(root):
     planted = {"MHE_CONFIG_SCALAR": "from-config", "LD_PRELOAD": "/marked-home/x.so",
                "NODE_OPTIONS": "--require /marked-home/x.js", "timezone": "Antarctica/Troll"}
     (ops / "config.yaml").write_text(json.dumps(planted), encoding="utf-8")
-    exported = {**{name: planted[name] for name in _CONFIG_NAMES[:3]}, "HERMES_TIMEZONE": planted["timezone"]}
+    # ``timezone`` is re-read from the file instead (``hermes_time.prefer_config_timezone``).
+    exported = {**{name: planted[name] for name in _CONFIG_NAMES[:3]}, "HERMES_TIMEZONE": None}
 
     assert _env_after_gateway_import(ops) == exported  # a profile that runs here: unchanged
 

@@ -934,6 +934,27 @@ def _timezone_offset_mismatch(stored: datetime, current: datetime) -> bool:
     return stored.utcoffset() != current.utcoffset()
 
 
+def _set_in_other_zone(stored: datetime) -> bool:
+    """True when *stored* was written under a profile timezone that has since changed. Offsets are
+    compared at the stored instant itself, so a slot beyond a DST change does not count."""
+    zone = get_timezone()
+    return (zone is not None and stored.tzinfo is not None
+            and stored.astimezone(zone).utcoffset() != stored.utcoffset())
+
+
+def _pending_slot_from_other_zone(job: dict[str, Any], now: str) -> bool:
+    """True when the zone moved while an unpinned cron job ran. Dispatch already stored the slot
+    after this one; recomputing from now after a move west would offer today's slot a second time.
+    The next due scan carries the kept slot into the new zone."""
+    if (job.get("schedule") or {}).get("kind") != "cron" or jobs_time.zone_for_job(job) is not None:
+        return False
+    try:
+        stored = datetime.fromisoformat(job.get("next_run_at") or "")
+    except ValueError:
+        return False
+    return _set_in_other_zone(stored) and _instant_after(stored, datetime.fromisoformat(now))
+
+
 def _stored_wall_clock_is_future(stored: datetime, current: datetime) -> bool:
     """True when the stored local wall-clock time has not arrived yet. Cron expresses wall-clock
     intent; after a timezone change an old offset can make a future run look due (21:00+10 →
@@ -2542,8 +2563,9 @@ def _advance_after_run(job: dict[str, Any], now: str, *, ladder_rung: bool = Fal
             _complete_job_record(job)
             return
 
-    job["next_run_at"] = compute_next_run(
-        job["schedule"], now, timezone=job.get("timezone"))
+    if not _pending_slot_from_other_zone(job, now):
+        job["next_run_at"] = compute_next_run(
+            job["schedule"], now, timezone=job.get("timezone"))
     if job["next_run_at"] is not None:
         if job.get("state") != "paused":
             job["state"] = "scheduled"
@@ -3106,6 +3128,33 @@ def _repair_timezone_shifted_cron(d: _DueJob) -> bool:
     return True
 
 
+def _follow_zone_moved_east(d: _DueJob) -> None:
+    """Pull a pending cron slot back to its own wall clock after the profile zone moved east.
+
+    22:00-06:00 stored before a move to -05:00 is 23:00 there, so the job would run an hour late.
+    The same wall clock in the new zone is the same slot, so it can neither fire twice nor be lost:
+    when that time already went by, the stored instant stays and fires once. A move WEST makes the
+    stored instant early instead, which ``_repair_timezone_shifted_cron`` handles when it comes due."""
+    from cron import quota_hold
+    from cron.unreachable_retry import is_retry_fire
+
+    raw = d.raw_next_run_dt
+    if not _set_in_other_zone(raw):
+        return
+    moved = raw.replace(tzinfo=get_timezone())
+    if not (_instant_after(moved, d.scan.now) and _instant_before(moved, raw)):
+        return
+    if (not _cron_next_run_matches_expr(d.schedule, raw)
+            or d.job.get(quota_hold.STATE_KEY) or is_retry_fire(d.job, d.next_run)):
+        return  # an edited expr, or parked past a closed quota window or for a retry
+    logger.info(
+        "Job '%s' next_run_at %s was set in another timezone; keeping its local time: %s",
+        d.label, d.next_run, moved.isoformat())
+    d.next_run, d.raw_next_run_dt, d.next_run_dt = moved.isoformat(), moved, moved
+    d.job["next_run_at"] = d.next_run
+    d.scan.persist(d.job["id"], next_run_at=d.next_run)
+
+
 def _rearm_stale_error_recurring(d: _DueJob) -> datetime:
     """Re-arm a recurring job wedged in persisted last_status=error; returns the effective
     next_run_dt.
@@ -3284,8 +3333,10 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     # The offset-repair path exists to rescue jobs that FOLLOW the profile zone across a zone
     # change. A pinned job's instant legitimately carries its own offset, so repair can only
     # misfire on it — skip it entirely.
-    if kind == "cron" and not manual_run and zone is None and _repair_timezone_shifted_cron(d):
-        return False
+    if kind == "cron" and not manual_run and zone is None:
+        if _repair_timezone_shifted_cron(d):
+            return False
+        _follow_zone_moved_east(d)
     d.next_run_dt = _rearm_stale_error_recurring(d)
     if _instant_after(d.next_run_dt, now) or spread_holds(job, d.next_run_dt, now):
         return False
