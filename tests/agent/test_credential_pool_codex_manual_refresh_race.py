@@ -1,6 +1,6 @@
 """Two pool instances refreshing one Codex ``manual:device_code`` row (#139727).
 
-``manual:*`` rows never write back to the auth.json singleton (#39236), so a pool instance
+``manual:*`` rows with their own grant never write back to the auth.json singleton (#39236), so a pool instance
 that waited on the store lock while a peer (another process, or the auxiliary client's own
 pool in the same gateway) rotated the row never saw the new pair: it POSTed the consumed
 refresh token, took ``refresh_token_reused`` as terminal and marked the login DEAD.
