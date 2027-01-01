@@ -2,8 +2,8 @@
   "cli-code.claude": {
     "prompt_tokens": {
       "context": 134,
-      "stable": 2060,
-      "volatile": 1273
+      "stable": 2084,
+      "volatile": 1239
     },
     "tool_tokens": 10638,
     "tools": [
@@ -34,8 +34,8 @@
   "cli.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1449,
-      "volatile": 1273
+      "stable": 1473,
+      "volatile": 1240
     },
     "tool_tokens": 10638,
     "tools": [
@@ -66,8 +66,8 @@
   "cli.gemini": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1871,
-      "volatile": 1272
+      "stable": 1895,
+      "volatile": 1238
     },
     "tool_tokens": 10638,
     "tools": [
@@ -98,8 +98,8 @@
   "cli.gpt": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 2644,
-      "volatile": 1270
+      "stable": 2668,
+      "volatile": 1236
     },
     "tool_tokens": 10718,
     "tools": [
@@ -130,8 +130,8 @@
   "cli.hermes": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1449,
-      "volatile": 1273
+      "stable": 1473,
+      "volatile": 1239
     },
     "tool_tokens": 10638,
     "tools": [
@@ -162,8 +162,8 @@
   "cron.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1018,
-      "volatile": 1274
+      "stable": 1042,
+      "volatile": 1240
     },
     "tool_tokens": 10638,
     "tools": [
@@ -194,8 +194,8 @@
   "desktop.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1756,
-      "volatile": 1274
+      "stable": 1780,
+      "volatile": 1241
     },
     "tool_tokens": 11294,
     "tools": [
@@ -227,8 +227,8 @@
   "discord.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1469,
-      "volatile": 1274
+      "stable": 1492,
+      "volatile": 1241
     },
     "tool_tokens": 10638,
     "tools": [
@@ -259,8 +259,8 @@
   "telegram.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1555,
-      "volatile": 1275
+      "stable": 1579,
+      "volatile": 1241
     },
     "tool_tokens": 10638,
     "tools": [

@@ -279,11 +279,14 @@ SESSION_SEARCH_GUIDANCE = (
 # clears it; size and the system[0] identity gate were both ruled out. The reword is empirically validated,
 # not understood — if you rewrite this sentence, re-verify against a subscription OAuth token, not an
 # sk-ant-api… key, which does not hit the filter. Dieted (#95681, maintainer-directed): the record-it /
-# patch-it coaching that used to open this block duplicated the ## Skills section (which teaches both "offer
-# to save as a skill" and "fix it with skill_manage(action='patch')") and skill_manage's own schema. The
+# patch-it coaching that used to open this block duplicated the ## Skills section (see _skill_upkeep_line) and
+# skill_manage's own schema. This wording answered on a subscription OAuth token on 2026-12-31. The
 # [SKILL_PRUNED] reload rule that followed moved to the compaction summary, the only place markers exist
 # (agent/context_compressor_tail.py::with_skill_safety_rule): fresh sessions no longer pay for it.
-SKILLS_GUIDANCE = "When you work out a non-trivial workflow, record it with skill_manage for future reuse."
+SKILLS_GUIDANCE = (
+    "Keep skills small. Add to one only for a fact about this setup that a smart model couldn't work out, or a "
+    "rule from the user, and fix or replace the old line before adding a new one."
+)
 
 # cronjob_manage is deferred behind tool_search by default, so its schema is unseen until a model describes it;
 # without this line frontier models only OFFERED to schedule. The exclusion sentence is AtlasOmnia's measured
@@ -1453,6 +1456,15 @@ def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict
 _ROW_BREAK_RE = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]+")
 
 
+def _skill_upkeep_line(available_tools: set[str] | None) -> str:
+    """Who fixes a skill: this session, or whoever reads the final message of one that cannot write skills."""
+    if available_tools is None or "skill_manage" in available_tools:
+        return ("If a skill you loaded is wrong or out of date, fix that line with skill_manage(action='patch') "
+                "before finishing.")
+    return ("You can't change skills here, so don't edit their files another way. If one is wrong, or you learned a "
+            "fact about this setup that a smart model couldn't work out, say so in your final message and name the skill.")
+
+
 def _render_skills_index(
     skills_by_category: dict[str, list[tuple[str, str]]],
     compact_categories: frozenset[str] | None, available_tools: set[str] | None, unloadable: list[str] = (),
@@ -1508,9 +1520,7 @@ def _render_skills_index(
         "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
         "code review, planning, and testing — load them even for tasks you already know how to do, because "
         "the skill defines how it should be done here.\n"
-        "If a skill has issues, fix it with skill_manage(action='patch').\n"
-        "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
-        "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
+        f"{_skill_upkeep_line(available_tools)}\n"
         "\n"
         "<available_skills>\n"
         + "\n".join(index_lines) + "\n"
