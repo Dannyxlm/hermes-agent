@@ -2,7 +2,8 @@
 
 ``now()`` returns a tz-aware datetime in the user's configured IANA timezone. Resolution order:
 ``HERMES_TIMEZONE`` env var, then ``timezone`` in ``~/.hermes/config.yaml``, else server-local
-time. Invalid timezone values log a warning and fall back — never crash.
+time. A process that loaded the gateway (``prefer_config_timezone``) asks config.yaml first. Invalid
+timezone values log a warning and fall back — never crash.
 """
 
 import locale
@@ -28,12 +29,14 @@ logger = logging.getLogger(__name__)
 # identity/value pair. Config-sourced entries re-resolve when config.yaml's mtime changes (below);
 # call reset_cache() after environment changes or to force an immediate re-read.
 _cache_lock = threading.Lock()
-_tz_cache: dict[tuple[str, str], tuple[str, Optional[ZoneInfo]]] = {}
+_tz_cache: dict[tuple[str, str, str], tuple[str, Optional[ZoneInfo]]] = {}
 # Config-sourced entries also remember the config file's mtime and when it was last checked, so a
 # long-lived process (the gateway, its cron ticker) follows an edited ``timezone`` within
 # ``_CONFIG_RECHECK_SECONDS`` instead of keeping the startup value until restart.
-_tz_stamp: dict[tuple[str, str], tuple[Optional[int], float]] = {}
+_tz_stamp: dict[tuple[str, str, str], tuple[Optional[int], float]] = {}
 _CONFIG_RECHECK_SECONDS = 5.0
+# Set for the life of the process by prefer_config_timezone().
+_config_first = False
 
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 # ASCII plus surrogateescape'd bytes only: the shape of native text decoded with the wrong codec.
@@ -92,8 +95,8 @@ def safe_strftime(value: datetime, fmt: str) -> str:
 
 def _env_timezone() -> str:
     """``HERMES_TIMEZONE`` when it may speak for the active profile. Under the multiplexed
-    gateway the env var holds only the DEFAULT profile's value (bridged from its config.yaml at
-    startup), so every routed profile must read its own config.yaml instead."""
+    gateway the env var can only describe the DEFAULT profile, so every routed profile must read
+    its own config.yaml instead."""
     from agent.secret_scope import is_multiplex_active  # lazy: secret_scope pulls in more than a clock needs
 
     if is_multiplex_active():
@@ -101,15 +104,36 @@ def _env_timezone() -> str:
     return os.getenv("HERMES_TIMEZONE", "").strip()
 
 
-def _timezone_cache_identity() -> tuple[str, str]:
+def prefer_config_timezone(configured: object) -> None:
+    """From now on config.yaml's ``timezone`` beats ``HERMES_TIMEZONE`` in this process, which stays
+    the fallback while config.yaml names none. The gateway's config bridge calls this with the value
+    it loaded. It is not exported: a copy in the environment outlives the next edit, here and in every
+    child process. A bypass worker must not read the profile file, so it does export its snapshot's."""
+    from agent.safe_worker_policy import worker_config_snapshot
+
+    global _config_first
+    zone = configured.strip() if isinstance(configured, str) else ""
+    if worker_config_snapshot() is not None:
+        if zone:
+            os.environ["HERMES_TIMEZONE"] = zone
+        return
+    _config_first = True
+    if zone:
+        os.environ.pop("HERMES_TIMEZONE", None)
+
+
+def _timezone_cache_identity() -> tuple[str, str, str]:
+    """``(source, its value, env fallback)``; the fallback is only ever set for config-first reads."""
     tz_env = _env_timezone()
-    return ("environment", tz_env) if tz_env else ("config", str(get_config_path()))
+    if tz_env and not _config_first:
+        return ("environment", tz_env, "")
+    return ("config", str(get_config_path()), tz_env)
 
 
 def _resolve_timezone_name() -> str:
     """Read the configured IANA timezone string (or ``""``). Does file I/O — callers cache."""
     tz_env = _env_timezone()
-    if tz_env:
+    if tz_env and not _config_first:
         return tz_env
     try:
         # Prefer the shared cached effective-config loader (mtime-keyed + libyaml, managed overlay
@@ -130,7 +154,7 @@ def _resolve_timezone_name() -> str:
                 return tz_cfg.strip()
     except Exception:
         pass
-    return ""
+    return tz_env
 
 
 def _config_mtime(path: str) -> Optional[int]:
