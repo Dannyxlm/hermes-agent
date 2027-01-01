@@ -21,6 +21,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from agent.conversation_compression_image_shrink import _IMAGE_SHRINK_TARGET_BYTES
+
 if TYPE_CHECKING:
     from agent.model_metadata_auth import ProbeAuth
 
@@ -524,6 +526,8 @@ def decide_image_input_mode(
 # ``run_agent._try_shrink_image_parts_in_messages`` shrink + retry on rejection
 # (e.g. Anthropic's 5 MB ceiling as HTTP 400). Provider ceilings are partial and
 # evolving; a proactive table would go stale and silently degrade quality.
+# Images we re-encode ourselves are the exception (``_transcode_for_provider``): a photo
+# stored as PNG is several times its source size, so that overshoot is ours to avoid.
 
 # Magic-byte signatures as ((offset, bytes), ...) conjunctions, checked in order.
 # Platforms lie about content-type (Discord serves PNG as ``image/webp`` for
@@ -558,22 +562,68 @@ def _sniff_mime_from_bytes(raw: bytes) -> Optional[str]:
 
 
 # Formats every major vision provider accepts natively. Anything else is transcoded
-# to PNG before declaring media_type or the provider returns HTTP 400 and the turn
+# to PNG or JPEG before declaring media_type or the provider returns HTTP 400 and the turn
 # fails; chat platforms freely accept AVIF (Chromium screenshots), HEIC (iPhone),
 # TIFF, BMP and ICO. SVG is vector — Pillow cannot rasterize it — so it is skipped.
 _UNIVERSALLY_SUPPORTED_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 
-def _transcode_to_png(raw: bytes) -> Optional[bytes]:
-    """Decode with Pillow and re-encode as PNG; None when impossible. HEIC/HEIF and
+# Byte ceiling for a transcoded image: the size the reactive shrink aims for, before base64.
+_TRANSCODE_MAX_BYTES = _IMAGE_SHRINK_TARGET_BYTES * 3 // 4 - 64
+# Long edge of a transcoded JPEG. Above what vision models resolve, below the 8000 px some reject.
+_TRANSCODE_JPEG_MAX_EDGE = 4096
+_TRANSCODE_JPEG_QUALITIES = (90, 85, 75)
+
+
+class _OverBudget(Exception):
+    """An encode passed its byte ceiling."""
+
+
+class _CappedBuffer(BytesIO):
+    """Stops an encode at the ceiling: a large photo takes seconds to finish as a PNG we would discard."""
+
+    def write(self, data: Any) -> int:
+        if self.tell() + len(data) > _TRANSCODE_MAX_BYTES:
+            raise _OverBudget
+        return super().write(data)
+
+
+def _encode(im: Any, fmt: str, buf: BytesIO, **options: Any) -> bytes:
+    im.save(buf, format=fmt, **options)
+    return buf.getvalue()
+
+
+def _has_visible_alpha(im: Any) -> bool:
+    return im.has_transparency_data and im.convert("RGBA").getchannel("A").getextrema()[0] < 255
+
+
+def _encode_for_provider(im: Any) -> tuple[bytes, str]:
+    """PNG when it fits the ceiling (screenshots, scans) or transparency needs it, else JPEG.
+    Depends only on the pixels, so replaying the same file keeps the prompt-cache prefix."""
+    with suppress(_OverBudget):
+        return _encode(im, "PNG", _CappedBuffer()), "image/png"
+    if _has_visible_alpha(im):
+        return _encode(im, "PNG", BytesIO()), "image/png"
+    icc = im.info.get("icc_profile")  # iPhone photos are Display P3; JPEG only keeps a profile it is handed
+    im = im if im.mode in {"RGB", "L"} else im.convert("RGB")
+    im.thumbnail((_TRANSCODE_JPEG_MAX_EDGE, _TRANSCODE_JPEG_MAX_EDGE))
+    for quality in _TRANSCODE_JPEG_QUALITIES:
+        with suppress(_OverBudget):
+            return _encode(im, "JPEG", _CappedBuffer(), quality=quality, icc_profile=icc), "image/jpeg"
+    # Still over: the reactive shrink handles it if the provider objects.
+    return _encode(im, "JPEG", BytesIO(), quality=quality, icc_profile=icc), "image/jpeg"
+
+
+def _transcode_for_provider(raw: bytes) -> Optional[tuple[bytes, str]]:
+    """Decode with Pillow and re-encode as ``(bytes, mime)``; None when impossible. HEIC/HEIF and
     AVIF need optional Pillow plugins, registered on demand; a missing plugin just
     looks like "can't decode" so the caller skips the image and the turn proceeds."""
     try:
-        from PIL import Image
+        from PIL import Image, ImageOps
     except ImportError:
         logger.info(
             "image_routing: Pillow not installed; cannot transcode "
-            "non-standard image format to PNG. Run `hermes pm repair` to restore Pillow, "
+            "non-standard image format. Run `hermes pm repair` to restore Pillow, "
             "or convert the image to PNG before sending it."
         )
         return None
@@ -585,14 +635,16 @@ def _transcode_to_png(raw: bytes) -> Optional[bytes]:
         import pillow_avif  # type: ignore
     try:
         with Image.open(BytesIO(raw)) as im:
+            with suppress(Exception):  # unreadable EXIF must not cost the user the image
+                ImageOps.exif_transpose(im, in_place=True)  # the output carries no EXIF
             # Normalise exotic modes to RGBA so PNG can serialise and transparency survives.
             if im.mode not in {"RGB", "RGBA", "L", "LA", "P"}:
-                im = im.convert("RGBA")
-            buf = BytesIO()
-            im.save(buf, format="PNG", optimize=False)
-            return buf.getvalue()
+                converted = im.convert("RGBA")
+                converted.info.pop("icc_profile", None)  # it describes the old mode (e.g. CMYK)
+                return _encode_for_provider(converted)
+            return _encode_for_provider(im)
     except Exception as exc:
-        logger.info("image_routing: Pillow could not transcode image to PNG -- %s", exc)
+        logger.info("image_routing: Pillow could not transcode image -- %s", exc, exc_info=True)
         return None
 
 
@@ -630,7 +682,7 @@ def _accepted_mimes() -> frozenset:
 def _file_to_data_url(path: Path) -> Optional[str]:
     """Encode a local image as a base64 data URL at native size (the agent retry
     loop shrinks on rejection, so lenient providers pay no silent quality tax);
-    MIMEs outside the accepted set are transcoded to PNG. None when unreadable,
+    MIMEs outside the accepted set are transcoded to PNG or JPEG. None when unreadable,
     blocked by the read guard, or untranscodable — the caller reports ``skipped``."""
     try:
         from agent.file_safety import raise_if_read_blocked
@@ -648,14 +700,14 @@ def _file_to_data_url(path: Path) -> Optional[str]:
         return None
     mime = _guess_mime(path, raw=raw)
     if mime not in _accepted_mimes():
-        if (transcoded := _transcode_to_png(raw)) is None:
+        if (transcoded := _transcode_for_provider(raw)) is None:
             logger.warning(
                 "image_routing: %s is %s which is not accepted by the active provider "
-                "and could not be transcoded to PNG; skipping this attachment.", path, mime,
+                "and could not be transcoded; skipping this attachment.", path, mime,
             )
             return None
-        logger.info("image_routing: transcoded %s (%s) -> image/png for provider compatibility", path.name, mime)
-        raw, mime = transcoded, "image/png"
+        logger.info("image_routing: transcoded %s (%s) -> %s for provider compatibility", path.name, mime, transcoded[1])
+        raw, mime = transcoded
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
