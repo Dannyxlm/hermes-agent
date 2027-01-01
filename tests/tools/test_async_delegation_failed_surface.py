@@ -12,7 +12,7 @@ import pytest
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from tests.waiting import wait_until
-from agent.subagents import background as ad
+from agent.subagents import background as ad, redaction
 
 
 @pytest.fixture(autouse=True)
@@ -327,3 +327,20 @@ def test_a_batch_entry_without_a_valid_index_is_never_reported_as_task_zero(lost
     failed, outcomes = ad.delegation_outcomes_for_session("ui-1")
     assert [(o["task_index"], o["status"]) for o in outcomes] == [(0, "completed"), (1, "unknown"), (2, "completed")]
     assert [(f["task_index"], f["status"], f["goal"]) for f in failed] == [(1, "unknown", "scan db")]
+
+
+def test_listing_scans_only_the_failed_text_it_returns(monkeypatch):
+    """The list is polled while a chat is open, so its cost must not grow with what finished children wrote."""
+    report = "a long successful report " * 200
+    _delegation("d-batch", status="completed", is_batch=True, goals=["a", "b"],
+                result={"results": [{"task_index": 0, "status": "completed", "summary": report},
+                                    {"task_index": 1, "status": "failed", "summary": report, "error": "boom"}]})
+    scanned = []
+    scan = redaction.redact_child_text
+    monkeypatch.setattr(redaction, "redact_child_text", lambda text, **kw: scanned.append(text) or scan(text, **kw))
+
+    failed, outcomes = ad.delegation_outcomes_for_session("ui-1")
+
+    assert [(r["task_index"], r["error"]) for r in failed] == [(1, "boom")]
+    assert [(r["task_index"], r["status"]) for r in outcomes] == [(0, "completed"), (1, "failed")]
+    assert sum(map(len, scanned)) < len(report)
