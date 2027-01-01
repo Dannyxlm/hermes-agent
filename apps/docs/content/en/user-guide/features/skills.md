@@ -611,7 +611,7 @@ A bundle is just a YAML alias — it doesn't install skills for you. The skills 
 
 ## Agent-Managed Skills (skill_manage tool)
 
-The agent can create, update, and delete its own skills via the `skill_manage` tool. This is the agent's **procedural memory** — when it figures out a non-trivial workflow, it saves the approach as a skill for future reuse.
+The agent can create, update, and delete its own skills via the `skill_manage` tool. This is the agent's **procedural memory**: facts about your setup, and your rules, that a model couldn't work out by itself.
 
 Skills and memory work together in the self-improvement loop: memory stores
 small durable facts that should always be in context, while skills store longer
@@ -621,12 +621,13 @@ below lets you require human review before those changes land.
 
 ### When the Agent Creates Skills
 
-The system prompt asks the agent to record a non-trivial workflow with `skill_manage` for
-future reuse. In practice that covers:
+The system prompt asks the agent to keep skills small, and to fix or replace an old line
+before adding a new one. It saves:
 
-- When it worked out a multi-step workflow worth repeating
-- When it hit errors or dead ends and found the working path
-- When the user corrected its approach
+- A fact about your setup that a smart model couldn't work out
+- A rule or correction from you
+
+Delegated subagents can't write skills. They report what they learned, and the parent decides.
 
 ### What a skill entry looks like
 

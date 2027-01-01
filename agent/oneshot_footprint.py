@@ -8,7 +8,7 @@ back into context. Two rules follow, both keyed on the same session marker the a
 delegation dispatcher already read (``HERMES_SINGLE_QUERY_SESSION``), so interactive sessions are untouched
 (``skill_manage`` itself stays offered: a one-shot may still author skills):
 
-* the ## Skills prompt drops the "record it / patch it / offer to save" coaching and the "load process skills
+* the ## Skills prompt drops the skill upkeep line and the "load process skills
   even for tasks you already know" push, keeping only "load a skill when it adds knowledge you lack";
 * delegation is capped per session (``delegation.oneshot_max_children``): subagents each re-pay a cold
   system prompt and re-explore the repo, and the observed spawns were mostly "independent review of my own

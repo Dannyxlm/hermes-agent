@@ -126,3 +126,11 @@ def test_scan_leaves_a_healthy_prompt_stored_before_the_skill_guidance_rewording
 
     assert _apply_json(db, monkeypatch, capsys)["cleared"] == []
     assert session_row(db, healthy)["system_prompt"] == legacy
+
+
+def test_a_prompt_stored_with_the_earlier_guidance_is_healthy(db, monkeypatch, capsys):
+    old = seed_session(db, "stored-before-2027", "telegram", system_prompt=(
+        "You are Hermes.\nWhen you work out a non-trivial workflow, record it with skill_manage for future reuse.\n"))
+    db.sessions.update_tool_pin(old, _pin("skills_list", "skill_manage"))
+    _apply_json(db, monkeypatch, capsys)
+    assert session_row(db, old)["system_prompt"]

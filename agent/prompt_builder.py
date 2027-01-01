@@ -235,10 +235,8 @@ def build_memory_guidance(
             "memory tool (target='user') — the built-in notes store is disabled, so never target='memory'. "
         )
     skill_routing = (
-        "Skills come first: when you learn something while doing a task — a "
-        "procedure, a pitfall, and the user's preferences and corrections "
-        "for that kind of work — record it in the skill you used or built "
-        "for the task (skill_manage), where it loads only when relevant. "
+        "Task-specific knowledge worth keeping, such as the user's preferences and corrections "
+        "for one kind of work, belongs in that task's skill (skill_manage), not in memory. "
         if skill_manage_available else
         "Task-specific knowledge — procedures, pitfalls, and the user's preferences "
         "and corrections for that kind of work — belongs in skills, not in memory, "
