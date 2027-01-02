@@ -270,3 +270,31 @@ def test_definite_pre_admission_refusal_does_not_retry(wake_owner, monkeypatch, 
     assert session_delivery.transfer_pending(path, record) is True
     assert record['status'] == 'failed'
     assert reason in record['error']
+
+
+def test_wake_refused_by_a_full_queue_is_admitted_once_when_there_is_room(wake_owner, monkeypatch):
+    """A full queue refuses before it writes anything, so the finished job's wake waits for room instead of being lost."""
+    from persistence.sqlite.authority import _admission_store
+    monkeypatch.setattr(_admission_store, 'ADMISSION_QUEUE_MAX', 1)
+    wake_owner.ready = True
+    first, late = ({'id': name, 'execution_id': 'run', 'name': name} for name in ('first', 'late'))
+    session_delivery.deliver_to_session(first, 'first result', 'chat')
+    assert 'queued' in session_delivery.deliver_to_session(late, 'late result', 'chat')
+    key = late['_bot_chat_delivery_receipts']['session:chat']['delivery_id']
+
+    parked = pending.read_pending(key)
+    assert parked['status'] == 'queued', parked
+    assert 'target_session_id' not in parked  # the chat may be compressed before it has room
+    pending.drain_legacy_pending()  # still full
+    assert pending.read_pending(key)['status'] == 'queued'
+    with SessionDB(wake_owner.home / 'state.db') as db:
+        db._conn.execute("UPDATE session_admissions SET status='terminal', outcome='completed'")
+        db._conn.commit()
+    monkeypatch.setattr(pending, '_now', lambda: pending.read_pending(key).get('retry_at', 0) + 1)
+    pending.drain_legacy_pending()
+    pending.drain_legacy_pending()
+    assert pending.read_pending(key)['status'] == 'transferred'
+    with SessionDB(wake_owner.home / 'state.db', read_only=True) as db:
+        rows = db._conn.execute('SELECT status FROM session_admissions WHERE request_id=?',
+                                ('cron-session:' + key,)).fetchall()
+    assert [row[0] for row in rows] == ['queued']
