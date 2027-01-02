@@ -8,6 +8,7 @@ method = _registry.method
 
 
 def _family_profiles(*, root=None, since=None):
+    from functools import partial
     from hermes_family import Profile, cached_family_graph, read_profile
     from hermes_family_storage import read_graph
     from hermes_cli.profiles import get_profile_dir, list_profile_names
@@ -31,7 +32,8 @@ def _family_profiles(*, root=None, since=None):
         stable_key,
         versions,
         cacheable=cacheable,
-        build=lambda: read_graph(paths, read_profile, root=root, since=since),
+        # This transport's access is decided by profile, never by a chat's owner or alias.
+        build=lambda: read_graph(paths, partial(read_profile, policies=False), root=root, since=since),
     )
     profiles.update(empty)
     return profiles, unavailable + failed

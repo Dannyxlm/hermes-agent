@@ -263,6 +263,15 @@ def _report_hint_eligible(row: dict, cutoff: float) -> bool:
     )
 
 
+def _failed_launches(launches, sessions):
+    """The launches ``status_for`` can call failed: by their own receipt, or by the newest turn of a thread's tip."""
+    tips = compression_tips(sessions)
+    def turn(row):
+        sid = row.get("child_session_id")
+        return sessions.get(tips.get(sid, sid), {}).get("turn_last")
+    return [row for row in launches if row.get("terminal_cause") in {"error", "failed_start"} or turn(row) == "failed"]
+
+
 def _populate_report_hints(conn, launches: list[dict], *, since: float | None) -> None:
     """Defer ``report_hint`` lookups to only bounded surviving eligible launches (<=200)."""
     cutoff = -1e300 if since is None else since
@@ -307,7 +316,7 @@ def read_waits(conn):
 
 def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None, walk="descendants",
                   admission_columns=frozenset(), launch_columns=frozenset(),
-                  return_leases=False, keep_sids=(), return_pruned=False):
+                  return_leases=False, keep_sids=(), return_pruned=False, policies=True):
     has_launches = "work_launches" in tables and walk != "lineage"
     walk = "ancestors" if seeds is None and since is not None else walk
     cte, params, _where = selection(name, columns, has_launches, seeds, since, walk)
@@ -349,8 +358,6 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
         ] if has_launches else []
         session_where, session_params = "1", ()
         has_sessions_to_fetch = True
-    if has_launches and "messages" in tables and launches:
-        _populate_report_hints(conn, launches, since=since)
     # A thread is owner-hosted and never exits: its newest admission says what it is doing or last did.
     last = (",(SELECT CASE WHEN status='terminal' THEN outcome ELSE status END FROM session_admissions "
             "WHERE target_session_id=s.id ORDER BY seq DESC LIMIT 1) AS turn_last"
@@ -361,8 +368,13 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
     sessions = {r["id"]: dict(r) for r in conn.execute(
         f"SELECT {fields}{turn} FROM sessions s WHERE {session_where}", session_params
     )} if has_sessions_to_fetch else {}
+    if has_launches and "messages" in tables and launches:
+        # The overview shows a report only on a failed node: reading every thread's last reply for it touched
+        # hundreds of message pages and discarded them.
+        shown = launches if walk != "ancestors" else _failed_launches(launches, sessions)
+        _populate_report_hints(conn, shown, since=since)
     aliases, owners = {}, {}
-    if "state_meta" in tables and sessions:
+    if policies and "state_meta" in tables and sessions:
         prefix = "gateway.local_policy.v1:"
         # Two releases gave POLICY_TARGET_INDEX different expressions: the raw JSON target and its text
         # form. One predicate per form lets either definition answer with an equality search; the raw one keeps
@@ -539,9 +551,13 @@ def _cross_profile_edges(path, own_profile):
             return ()
         return tuple(
             (r[0], r[1])
+            # Two ranges, not ``!=``: SQLite answers an inequality by scanning the whole launcher index, and nearly
+            # every launch is the profile's own.
             for r in conn.execute(
-                "SELECT DISTINCT launcher_profile, launcher_session_id "
-                "FROM work_launches WHERE launcher_profile != ? AND launcher_session_id IS NOT NULL",
+                "SELECT launcher_profile, launcher_session_id FROM work_launches "
+                "WHERE launcher_profile < ?1 AND launcher_session_id IS NOT NULL UNION "
+                "SELECT launcher_profile, launcher_session_id FROM work_launches "
+                "WHERE launcher_profile > ?1 AND launcher_session_id IS NOT NULL",
                 (own_profile,),
             ).fetchall()
         )

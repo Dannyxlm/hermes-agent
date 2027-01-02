@@ -226,8 +226,12 @@ def read_profile(
     since=None,
     walk="descendants",
     keep_sids=(),
+    policies=True,
 ) -> Profile:
-    """One read-only metadata cut, optionally restricted to an indexed launch graph."""
+    """One read-only metadata cut, optionally restricted to an indexed launch graph.
+
+    ``policies=False`` leaves ``aliases`` and ``owners`` empty for a caller that checks neither: they come from each
+    chat's stored policy, a document of about a hundred kilobytes."""
     resolved = Path(path).resolve()
     projects_path = resolved.parent / "projects.db"
     cache_key = None
@@ -243,6 +247,8 @@ def read_profile(
                 cache_key = (name, str(resolved), seeds_key, walk)
             else:
                 cache_key = (name, str(resolved), seeds_key, walk, keep_sids_key)
+            if not policies:
+                cache_key += ("no_policies",)
             with _READ_PROFILE_CACHE_LOCK:
                 cached = _READ_PROFILE_CACHE.get(cache_key)
                 if (
@@ -278,6 +284,8 @@ def read_profile(
         )
         if keep_sids_key != ():
             meta_kwargs["keep_sids"] = keep_sids_key
+        if not policies:
+            meta_kwargs["policies"] = False
         # Support tests that monkeypatch read_metadata with a 5-tuple return value.
         if read_metadata is _DEFAULT_READ_METADATA:
             sessions, launches, aliases, owners, waits, lease_entries, pruned_children = read_metadata(
