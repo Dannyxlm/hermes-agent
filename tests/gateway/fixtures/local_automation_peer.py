@@ -64,7 +64,7 @@ def probe(base, source):
 
     async def unviewed(desc, sid):
         # No viewer is left: the completion is committed behind the running turn and the human follower,
-        # in FIFO order. A process exit joins the waiting prompt in the same turn
+        # and runs after them. A process exit runs a turn of its own after the waiting prompt
         # (the work goes on while no client is connected); a watch match is written into the session as a
         # note (no model call, #134889 LC-7). Either way the next turn sees it.
         await wait(lambda: any(r['principal_id'].startswith('automation:') for r in rows()))
@@ -86,11 +86,10 @@ def probe(base, source):
         else:
             assert len(completion_turns()) == 1, 'the unviewed completion must resume the parent once'
             assert noted() == [], 'a resumed completion is not also a note'
-            # A result card would hide the human prompt in this mixed turn.
-            assert found == [(None, None)], found
-            latest = next(m for m in reversed(completion_turns()[0]['messages']) if m['role'] == 'user')
-            text = str(latest['content'])
-            assert text.index('HUMAN_FIFO_FOLLOWER') < text.index('[Internal notification, not user input]') < text.index('REAL_TERMINAL_COMPLETION'), text
+            # The person's prompt ran first, on its own; the completion is a result card in the turn after it.
+            assert len(found) == 1 and found[0][0] == 'process_complete', found
+            users = [str(m['content']) for m in completion_turns()[0]['messages'] if m['role'] == 'user']
+            assert 'HUMAN_FIFO_FOLLOWER' in str(users[:-1]) and 'HUMAN_FIFO_FOLLOWER' not in users[-1], users
         async with websocket(home, desc) as ws:
             assert 'result' in await rpc(ws, 'session.resume', session_id=sid)
             assert 'result' in await rpc(ws, 'prompt.submit', session_id=sid, input_id='after', text='AFTER_NOTE')
