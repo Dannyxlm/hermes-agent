@@ -883,6 +883,9 @@ check itself uses `--no-agent`.
 - Desktop, dashboard and TUI owners consume the durable mailbox at their normal
   idle boundary, preserving history and queued local work. A busy owner is not a
   second-writer invitation. An unsupported live owner keeps the wake deferred.
+- A chat whose queue is full refuses the wake without saving it. The wake stays
+  deferred and is sent again on later scheduler ticks, at most 15 minutes apart,
+  until the chat has room.
 - Without an owner, a later scheduler tick claims the deferred wake before
   resuming that exact session through the CLI's normal ownership checks. No new
   conversation is created. A serving scheduler is still required after restart.

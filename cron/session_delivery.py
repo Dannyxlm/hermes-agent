@@ -267,6 +267,16 @@ def _transfer_pending(path: Path, record: dict) -> bool:
                 record.update(status='failed', error=f'scheduled wake ownership refused ({exc}); not delivered')
             save()
             return True
+        if isinstance(exc, GatewayRPCError) and str(exc) == 'queue_full' and not record.get('admission_id'):
+            # The cap refuses before anything is written, so this id is safe to send again. Nothing holds the
+            # old target either: the chat may be compressed into a new session before it has room.
+            from cron.bot_chat_legacy import _retry
+            record.pop('target_session_id', None)
+            record.update(status='queued', error=None)
+            _retry(record, exc)
+            save()
+            logger.info("Scheduled wake %s waits: the chat's queue is full", record.get("id"))
+            return True
         if record.get("status") == "claimed":
             record.update(status="ambiguous", error="scheduled wake admission unverified; inspect before rearming")
             save()
