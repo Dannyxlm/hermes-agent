@@ -13,6 +13,7 @@ from persistence.authority.admissions import (
     wait_values, wait_view)
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
+from session_rules.queue_order import queue_key
 
 from .._authority import session_runtime
 from ..conversation import launch_waits
@@ -46,17 +47,19 @@ class AdmissionWritesMixin:
                 raise rows.unknown("worker_execution", session_id)
             if blocked or workers:
                 return None
-            first = min((row for row in session_rows if row["status"] == "queued"),
-                        key=lambda row: row["intent"] != "redirect", default=None)
+            queued = sorted((row for row in session_rows if row["status"] == "queued"), key=lambda row: queue_key(
+                seq=row["seq"], intent=row["intent"], request_id=row["request_id"], payload=row["payload"]))
+            first = queued[0] if queued else None
             if head is not ANY_HEAD and (first["admission_id"] if first is not None else None) != head:
                 return False
             if first is None:
                 return None
-            queued = [row for row in session_rows if row["status"] == "queued" and row["seq"] > first["seq"]]
-            siblings = queued[:len(batch)]
+            siblings = queued[1:1 + len(batch)]
             if tuple(row["admission_id"] for row in siblings) != batch:
                 return False
-            if rows.held_requests(authority, session_id) & {row["request_id"] for row in (first, *siblings)}:
+            held = rows.held_requests(authority, session_id)
+            if held & {row["request_id"] for row in (first, *siblings)} or (first["intent"] != "redirect" and any(
+                    row["request_id"] in held for row in queued if row["seq"] < first["seq"])):
                 raise AuthorityRefusal("queue_held")
             entry = session_runtime(authority, rows._bound_id(session_id))
             queued_epochs = [row["owner_epoch"] for row in (first, *siblings)]

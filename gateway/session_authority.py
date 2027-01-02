@@ -655,9 +655,8 @@ class SessionAuthority:
         text = payload.get('text')
         if text is None:
             text = payload.get('native_text_v1', {}).get('event', {}).get('text', '')
-        from gateway.session_queued_controls import queued_controls
-        # The automation descriptor ``session_automation.admission_display`` reads its card from.
-        automation = bool(payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation'))
+        from gateway.session_queued_controls import is_automatic, queued_controls
+        automation = is_automatic(row)
         return PendingAdmission(**vars(self._receipt(row)), input_id=row['request_id'], text=text,
                                 controls=queued_controls(self, row), steering=row['outcome'] == STEERING,
                                 client=(payload.get('surface_v1') or {}).get('client'), automation=automation,
@@ -1631,8 +1630,8 @@ class SessionAuthority:
             if any(row['status'] == 'unknown' for row in pending):
                 raise AuthorityRefusal('unknown_execution')
             first = session_queue_hold.next_queued(pending)
-            if await session_queue_hold.drain_holds_head(self, ref, live, first):
-                return 'held', first
+            if held := await session_queue_hold.drain_holds_head(self, ref, live, first, pending):
+                return 'held', held
             from gateway.session_automation import withdraw_read_completions
             if await withdraw_read_completions(self, records):
                 return False, first

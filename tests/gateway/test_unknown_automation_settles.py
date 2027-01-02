@@ -49,7 +49,7 @@ def _runner(tmp_path, monkeypatch, executed):
 
 
 async def _lost_head_then_restart(tmp_path, monkeypatch, executed, admit_head):
-    """Owner 1 admits a head (via ``admit_head``) and a person's follower, claims the head, dies.
+    """Owner 1 admits a head (via ``admit_head``), claims it, admits a person's follower, dies.
     Owner 2 starts on the same store. Returns (store, owner2, head_id, follower_id)."""
     store, runner = _runner(tmp_path, monkeypatch, executed)
     db = store.persistence
@@ -61,9 +61,9 @@ async def _lost_head_then_restart(tmp_path, monkeypatch, executed, admit_head):
     actor = AuthorityConnection(first, Peer(), {'user_id': 'human'}).actor
     first._schedule = lambda ref: None
     head_id = await admit_head(first, actor, ref)
-    follower = await first.submit(actor, Submission('follower', ref, {'text': 'FOLLOWER'}, 'queue'))
-    claimed = db.admissions.claim(epoch=first.epoch, session_id='s')
+    claimed = db.admissions.claim(epoch=first.epoch, session_id='s')  # first: a waiting person goes ahead of a wake
     assert claimed.admission_id == head_id
+    follower = await first.submit(actor, Submission('follower', ref, {'text': 'FOLLOWER'}, 'queue'))
     seed_messages(db, 's', {'role': 'user', 'content': 'HEAD'})  # the lost turn got as far as its user row
     second = await initialize_session_authority(runner, profile_id='p', instance_id='owner-2')
     second.sessions['s'] = LiveSession(source, 's')
@@ -182,7 +182,7 @@ async def test_a_one_shot_that_only_looks_like_a_wake_still_pauses_the_fifo(tmp_
 @pytest.mark.asyncio
 @pytest.mark.parametrize('admit_head', [_wake_head, _person_head], ids=['behind_a_wake', 'behind_a_person'])
 async def test_a_wake_that_waited_days_behind_a_lost_turn_is_cancelled_not_run(tmp_path, monkeypatch, admit_head):
-    """Settling the lost turn runs its queue: a recent wake still runs, a days-old one never does."""
+    """Settling the lost turn runs its queue: a recent wake still runs, after the person; a days-old one never does."""
     executed, wakes = [], {}
 
     async def head_then_wakes(authority, actor, ref):
@@ -199,7 +199,7 @@ async def test_a_wake_that_waited_days_behind_a_lost_turn_is_cancelled_not_run(t
         authority._schedule(SessionRef('p', 's'))
         live = authority.sessions['s']
         await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
-        assert [text.rpartition('\n')[2] for text in executed] == ['recent', 'FOLLOWER']
+        assert [text.rpartition('\n')[2] for text in executed] == ['FOLLOWER', 'recent']
         assert _statuses(authority.persistence)[follower_id] == ('terminal', 'completed')
     finally:
         store.close_all_db_handles()

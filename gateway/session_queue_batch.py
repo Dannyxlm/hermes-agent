@@ -3,9 +3,13 @@
 Only the execution copy changes. Each receipt retains its input, fingerprint and queue position
 until the store claims the exact prefix together. Independent executions (commands, hosted tasks,
 API requests, etc.) and changes of sender or reply destination are FIFO boundaries.
+
+Automatic alerts sort behind people's messages (``session_rules.queue_order``) and never join one: what a person
+wrote is answered on its own, and the alerts that waited behind it share the turn after it.
 """
 import asyncio
 from copy import deepcopy
+from types import SimpleNamespace
 
 from gateway import session_queue_hold
 from gateway.config import Platform
@@ -14,6 +18,7 @@ from gateway.session_operator import check_local_input, is_viewer_input
 from gateway.session_viewer_close import watched
 from persistence.core.errors import AuthorityRefusal
 from session_rules.automation import automation_descriptor
+from session_rules.queue_order import JOB_WAKE, alert_source, wake_source
 
 
 def _viewer_key(row):
@@ -48,7 +53,17 @@ def _native_key(live, row):
     return row['principal_id'], anchor, context, event
 
 
-def _kind(live, row):
+def _proven_wakes(home, rows):
+    """The admission ids of the scheduler's and the T3 watcher's wakes in *rows*. Reads the scheduler's saved
+    records, so call it off the event loop: a wake shares a turn only if a restart can settle that turn."""
+    from cron.session_delivery import admitted_wake
+    return frozenset(row['admission_id'] for row in rows if (source := wake_source(row['request_id'], row['payload']))
+                     and (source != JOB_WAKE or admitted_wake(home, SimpleNamespace(**row)) is not None))
+
+
+def _kind(live, row, wakes=frozenset()):
+    if row.get('admission_id') in wakes:
+        return 'wake', (row['principal_id'], row['payload'].get('local_operator_v1'))
     descriptor = automation_descriptor(row['payload'])
     if descriptor:
         if _producer(descriptor['identity']) not in _NOTED_PRODUCERS:
@@ -78,24 +93,30 @@ async def _validate(authority, ref, live, row):
 
 async def ready_batch(authority, ref, live, pending):
     """Preflight every follower. A refusal is the follower's, never the head's."""
-    queued = [r for r in pending if r['status'] == 'queued']
+    queued = sorted((r for r in pending if r['status'] == 'queued'), key=session_queue_hold.queue_order)
     # The priority head may be anywhere in sequence order. It runs alone, never with the waiting FIFO.
     if any(row.get('intent') == 'redirect' for row in queued):
         return []
     if len(queued) < 2 or live.source.platform == Platform.API_SERVER:
         return []
+    wakes = frozenset()
+    if (live.source.platform == Platform.LOCAL and alert_source(queued[0]['request_id'], queued[0]['payload'])
+            and any(wake_source(r['request_id'], r['payload']) for r in queued)):
+        from gateway.session_persistence import authority_persistence
+        wakes = await asyncio.to_thread(_proven_wakes, authority_persistence(authority).scope.profile_dir, queued)
     keys, batch = {}, []
     size = 0
     for row in queued:
-        kind = _kind(live, row)
+        kind = _kind(live, row, wakes)
         if not kind or session_queue_hold.is_held(live, row['request_id']):
             break
         name, key = kind
         if name not in keys and keys:
-            # A native reply needs its own delivery envelope. Closing a chat also
-            # makes results notes; a disconnected viewer alone does not.
+            if 'prompt' in (name, *keys):
+                break  # a person's message and an automatic alert never read as one message
+            # Closing a chat makes results notes, while a wake still runs; a disconnected viewer alone does not.
             from gateway.session_completion_notes import _closed_by_user
-            if live.source.platform != Platform.LOCAL or (not watched(live) and _closed_by_user(authority, ref.session_id)):
+            if not watched(live) and _closed_by_user(authority, ref.session_id):
                 break
         if keys.setdefault(name, key) != key:
             break
@@ -134,9 +155,38 @@ def claimed_goal_reply(row) -> tuple[tuple[int, str], ...]:
     return ((row['seq'], row['payload']['text']),)
 
 
+#: Who a turn of several alerts is from. It is never the chat's owner, whose login the wakes were sent with.
+ALERTS_AUTHOR = {'id': 'bot:automatic-alerts', 'name': 'Automatic alerts', 'is_bot': True}
+
+
+def _compile_alerts(claim, batch):
+    """One notice turn for waiting alerts that include a wake, each under its own number and source.
+
+    It stays finite only if every alert was: a background result's turn may start and wait for work, and sharing
+    a turn with a wake must not take that away."""
+    from gateway.session_display import notice_display
+    from session_rules.display_kinds import notice_presentation
+    count = len(batch)
+    texts = [f"[Automatic alert {i} of {count} \u00b7 {alert_source(r['request_id'], r['payload'])} \u00b7 not the user]\n"
+             f"{r['payload']['text']}" for i, r in enumerate(batch, 1)]
+    payload = {
+        'text': '\n\n'.join((f'[{count} automatic alerts waited while this chat was busy. None is from the user. Read them '
+                             'together, newest last: a later one can make an earlier one out of date.]', *texts)),
+        'cli_turn_v1': {'turn_author': dict(ALERTS_AUTHOR)},
+        'display_v1': notice_display(f'{count} automatic alerts', texts, **notice_presentation())}
+    if all(r['payload'].get('finite') for r in batch):
+        payload['finite'] = True
+    if (operator := next((r['payload']['local_operator_v1'] for r in batch if 'local_operator_v1' in r['payload']), None)):
+        payload['local_operator_v1'] = operator
+    return dict(claim, payload=payload, batch_ids=tuple(r['admission_id'] for r in batch[1:]), goal_reply=(),
+                submission_ids=[r['request_id'] for r in batch if is_viewer_input(r)])
+
+
 def compile_claim(claim, batch):
     if not claim or not batch:
         return claim
+    if any(wake_source(r['request_id'], r['payload']) for r in batch):
+        return _compile_alerts(claim, batch)
     prompts = [r for r in batch if not automation_descriptor(r['payload'])]
     payload = deepcopy((prompts or batch)[0]['payload'])
     payload['text'] = _join(batch)
@@ -242,6 +292,9 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
         if row and batch:
             row.update(payload=prepared['payload'], batch_ids=followers, goal_reply=prepared['goal_reply'],
                        batch_rows=[admission_row(member) for member in claimed.batch],
+                       # A result of a thread brief anywhere in the batch: the turn still works for that brief.
+                       root_admission_id=next((m.root_admission_id for m in (claimed, *claimed.batch)
+                                               if m.root_admission_id is not None), None),
                        submission_ids=prepared['submission_ids'])
         row = authority._stamp_claim(ref, live, row, publish=False)
         if row:

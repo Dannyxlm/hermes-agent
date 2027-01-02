@@ -68,11 +68,15 @@ async def test_one_claim_drains_the_ready_snapshot_in_order(tmp_path, monkeypatc
                 kind = 'async_delegation' if i % 2 else 'completion'
                 await _deliver(runner, authority, ref, (kind, f'item-{i}', i))
         live = authority.sessions[ref.session_id]
+        person, _ = await authority._claim_next(ref, live)
+        assert person['submission_ids'] == ['human-3', 'human-7'] and person['payload']['text'] == 'item-3\n\nitem-7'
+        authority.persistence.admissions.settle(epoch=authority.epoch, admission_id=person['admission_id'],
+                                                generation=person['generation'], outcome='completed')
         claimed, _ = await authority._claim_next(ref, live)
-        text = claimed['payload']['text']
-        assert claimed['submission_ids'] == ['human-3', 'human-7']
-        assert [text.count(f'item-{i}') for i in range(10)] == [1] * 10
-        assert [text.index(f'item-{i}') for i in range(10)] == sorted(text.index(f'item-{i}') for i in range(10))
+        text, results = claimed['payload']['text'], [i for i in range(10) if i not in (3, 7)]
+        assert claimed['submission_ids'] == []
+        assert [text.count(f'item-{i}') for i in range(10)] == [int(i in results) for i in range(10)]
+        assert [text.index(f'item-{i}') for i in results] == sorted(text.index(f'item-{i}') for i in results)
         _human(authority, ref, 'late', 'next turn')
         rows = authority.persistence.admissions.list(session_id=ref.session_id)
         assert [r.request_id for r in rows if r.status == 'queued'] == ['late']
@@ -144,8 +148,8 @@ async def test_busy_session_keeps_the_completion_durably_until_its_turn(tmp_path
 
         seen = _turns(runner, authority, target)
         await authority._drain(ref)
-        text, _ = seen[0]
-        assert len(seen) == 1 and text.index('FIRST') < text.index('RESULT_')
+        (first, _), (text, _) = seen
+        assert first == 'FIRST'
         assert all(f'RESULT_{name}' in text for name in (_PROCESS[1], evt['session_id']))
         assert _notes(authority, target) == []
         assert [r['outcome'] for r in _admissions(authority, ref)] == ['cancelled', 'completed']
@@ -186,8 +190,8 @@ async def test_results_the_agent_already_read_do_not_come_back(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_input_admitted_after_the_completion_sees_its_note(tmp_path, monkeypatch):
-    """The idle decision is the FIFO's: a human input committed after the completion runs after its note."""
+async def test_input_admitted_after_the_completion_runs_first_and_keeps_its_note(tmp_path, monkeypatch):
+    """Whether a result is a note or a turn is known only when it runs, so a person never waits to find out."""
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
     try:
         target = _target(runner, authority, ref)
@@ -195,7 +199,7 @@ async def test_input_admitted_after_the_completion_sees_its_note(tmp_path, monke
         _human(authority, ref, 'human', 'AFTER')
         seen = _turns(runner, authority, target)
         await authority._drain(ref)
-        assert seen == [('AFTER', 1)]
+        assert seen == [('AFTER', 0)]
         assert len(_notes(authority, target)) == 1
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)

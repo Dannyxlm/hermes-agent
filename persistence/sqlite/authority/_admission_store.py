@@ -22,13 +22,14 @@ from persistence.authority.admissions import (
     SteerEvidence, SteerTransfers, check_batch, check_return_batch, merged_wait, raise_gate, wait_values, wait_view)
 from persistence.core.errors import AuthorityRefusal
 from session_rules.launches import is_brief
+from session_rules.queue_order import queue_key
 
 from .._schema import _delete_meta, _meta_row
 from ..conversation._store.compression import _compression_lineage_on
 from ..conversation._store.launch_waits import (
     adopt_waits_on_conn, cancelled_follow_ups_on_conn, clear_stop_fence_on_conn, end_root_on_conn,
     link_continuation_on_conn, root_of_on_conn)
-from ._admission_owner import authorize_admission, close_discarded_turn, keep_lost_input
+from ._admission_owner import authorize_admission, close_discarded_turn, keep_lost_alerts, keep_lost_input
 from ._queue_hold import add_held, held_requests, inherit_hold, release_hold, resume_hold
 from ._runtime import (
     WAIT_PREFIX,
@@ -231,12 +232,22 @@ def latest_session_admission(holder, *, session_id: str, payload_marker: str) ->
                 cursor.close()
 
 
+def _queued_in_order(conn, session_id: str) -> list:
+    """The session's queued rows in the order they run (``session_rules.queue_order``)."""
+    rows = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq",
+                        (session_id,)).fetchall()
+    if len(rows) < 2:
+        return rows  # nothing to order, so a lone row's payload is not decoded here
+    return sorted(rows, key=lambda row: queue_key(seq=row['seq'], intent=row['intent'], request_id=row['request_id'],
+                                                  payload=json.loads(row['payload_json'])))
+
+
 _ANY_HEAD = object()
 
 
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
                         batch=()) -> dict[str, Any] | Literal[False] | None:
-    """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
+    """Claim the queue's head (``session_rules.queue_order``: arrival order, automatic alerts last). ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
     validate the row that is now first. The claimed row carries ``queued_owner_epoch``, the ``owner_epoch`` it held
@@ -257,20 +268,21 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             raise AuthorityRefusal('unknown_execution')
         if blocked or workers:
             return None
-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
-                           "ORDER BY (intent='redirect') DESC, seq LIMIT 1", (session_id,)).fetchone()
+        queued = _queued_in_order(conn, session_id)
+        row = queued[0] if queued else None
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
             return None
-        siblings = []
-        if batch:
-            siblings = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
-                                    "AND seq>? ORDER BY seq LIMIT ?", (session_id, row['seq'], len(batch))).fetchall()
-            if tuple(sibling['admission_id'] for sibling in siblings) != batch:
-                return False
+        siblings = queued[1:1 + len(batch)]
+        if tuple(sibling['admission_id'] for sibling in siblings) != batch:
+            return False
         # A person's Stop holds these rows until they resume the queue (``hold_session_queue``), across restarts.
-        if held_requests(conn, session_id) & {member['request_id'] for member in (row, *siblings)}:
+        # An alert it held still stops what arrived after it, though that now sorts ahead of the alert.
+        held = held_requests(conn, session_id)
+        if held and (held & {member['request_id'] for member in (row, *siblings)} or (
+                row['intent'] != 'redirect'
+                and any(other['request_id'] in held for other in queued if other['seq'] < row['seq']))):
             raise AuthorityRefusal('queue_held')
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))
@@ -681,6 +693,8 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         closing = None if _captured is not None and row['owner_epoch'] == epoch else notice
         if owner_settle and closing is not None:
             closing = keep_lost_input(holder, conn, row, members, closing)
+        if not (_captured is not None and row['owner_epoch'] == epoch):
+            keep_lost_alerts(holder, conn, row, members)
         close_discarded_turn(holder, conn, row, closing)
         _retire_admission_workers(conn, row, row['owner_epoch'])
         for member in members:

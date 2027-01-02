@@ -134,7 +134,7 @@ ownership for a redelivered event.
 ├── async_delegations     — Async delegation bookkeeping
 ├── delivery_obligations  — Gateway outbox (owed replies); created lazily by gateway/delivery_ledger.py
 ├── runtime_epoch         — Session authority's owner epoch + instance id (one row)
-├── session_admissions    — Durable per-session input FIFO (queued → started → terminal; unknown on owner loss)
+├── session_admissions    — Durable per-session input queue: arrival order, automatic alerts last (queued → started → terminal; unknown on owner loss)
 ├── worker_executions     — Managed worker/child/cron/kanban executions bound to a session and epoch
 ├── worker_receipts       — Ordered, digest-checked results a managed worker reported
 └── schema_version        — Single-row table tracking migration state
