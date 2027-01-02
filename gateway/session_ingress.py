@@ -350,6 +350,20 @@ async def execute_admission(authority, ref, row):
         return await _execute_claimed(authority, ref, row)
 
 
+async def _wake_reply_expected(authority, row) -> bool | None:
+    """False for a cron wake into this chat, else None (unknown). Nobody typed a wake, so a bare silence marker may
+    end its turn without the "needed a reply" warning. The scheduler's own saved record proves one; the request id
+    alone never does, as any client can send it."""
+    from cron.session_delivery import WAKE_REQUEST_PREFIX, admitted_wake
+    if not str(row.get('request_id') or '').startswith(WAKE_REQUEST_PREFIX):
+        return None
+    store = authority_persistence(authority)
+    record = await store.aio.admissions.get(admission_id=row['admission_id'])
+    if record is None or await asyncio.to_thread(admitted_wake, store.scope.profile_dir, record) is None:
+        return None
+    return False
+
+
 async def _execute_claimed(authority, ref, row):
     raw = authority.take_admission_raw(row['admission_id'])  # every path below ends the row
     from gateway.session_completion_notes import note_if_unviewed
@@ -376,7 +390,8 @@ async def _execute_claimed(authority, ref, row):
     else:
         from gateway.session_ingress_media import restore_attachments
         event = MessageEvent(text=row['payload']['text'], source=live.source,
-                             message_id=row['admission_id'], **restore_attachments(row['payload']))
+                             message_id=row['admission_id'], reply_expected=await _wake_reply_expected(authority, row),
+                             **restore_attachments(row['payload']))
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
             event = restore_local_automation(authority, ref, row)
