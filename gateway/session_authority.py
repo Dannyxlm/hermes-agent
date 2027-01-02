@@ -66,12 +66,12 @@ route_order = count(1)
 
 def admission_row(record):
     """The admission row dict of *record* (None stays None) that the drain, the settlement and the
-    producers read; a claim's row keeps its ``transcript_mark``."""
+    producers read; a claim's row keeps its ``transcript_mark``. A ``display_v1`` that is no object reads as empty."""
     if record is None:
         return None
-    row = asdict(record)
-    row.pop('queued_owner_epoch', None)
-    row.pop('batch', None)
+    row = {key: value for key, value in asdict(record).items() if key not in ('queued_owner_epoch', 'batch')}
+    if not isinstance((row['payload'] or {}).get('display_v1', {}), dict):
+        row['payload']['display_v1'] = {}
     return row
 
 

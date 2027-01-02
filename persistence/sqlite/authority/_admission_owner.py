@@ -13,7 +13,7 @@ from persistence.authority.admissions import ActiveReplace, CarrierRewind, Retry
 from persistence.core.errors import AuthorityRefusal
 from session_rules.api_payloads import compacted_api_payload
 from session_rules.automation import folded_payload
-from session_rules.queue_order import is_report
+from session_rules.queue_order import is_report, quote_alert
 
 from ..conversation._store.launch_waits import end_root_on_conn
 from ._runtime import (
@@ -276,7 +276,8 @@ def keep_lost_alerts(holder, conn, row, members):
         (*chain, row['transcript_mark']))]
     lost = [{'role': 'user', 'content': payload['text'], 'timestamp': time.time(),
              'display_kind': INTERNAL_NOTIFICATION_DISPLAY_KIND, 'display_metadata': notice_presentation()}
-            for _request_id, payload in reports if not any(payload['text'] in text for text in written)]
+            for _request_id, payload in reports
+            if not any(payload['text'] in text or quote_alert(payload['text']) in text for text in written)]
     if lost:
         _append_messages_in_transaction(holder, conn, chain[-1], lost)
 

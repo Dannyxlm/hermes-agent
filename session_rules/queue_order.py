@@ -64,7 +64,8 @@ def alert_source(request_id: object, payload: object) -> str | None:
             return source
         # A scheduled result delivered to a Bot Chat. A teammate's message there declares no notice.
         return JOB_WAKE if descriptor.get(PRESENTATION_KEY) == NOTICE_PRESENTATION else None
-    if (payload.get("display_v1") or {}).get("kind") == INTERNAL_NOTIFICATION_DISPLAY_KIND:
+    display = payload.get("display_v1")
+    if isinstance(display, Mapping) and display.get("kind") == INTERNAL_NOTIFICATION_DISPLAY_KIND:
         return "thread"  # only the server's own thread update is granted this kind
     return wake_source(request_id, payload)
 
@@ -77,6 +78,12 @@ def is_report(request_id: object, payload: object) -> bool:
     if isinstance(descriptor, Mapping) and descriptor:
         return identity_producer(descriptor.get("identity")) in _REPORTS
     return wake_source(request_id, payload) is not None
+
+
+def quote_alert(text: str) -> str:
+    """An alert's own words inside a turn it shares: every line is quoted, so none can pass for the server's header
+    of another alert or for a person's message. ``splitlines`` also ends a line at a bare CR, U+2028 and the like."""
+    return "\n".join(f"> {line}".rstrip() for line in text.splitlines())
 
 
 def queue_key(*, seq: int, intent: str | None, request_id: object, payload: object) -> tuple[bool, bool, int]:
