@@ -56,23 +56,46 @@ class Desk:
                                     work, root / "gateway.log")
         assert self.gw.wait_event(lambda e: e["type"] == "gateway.ready", timeout=BOOT_S), self.gw.tail()
 
-    def open(self, text: str, stored: str | None = None, **params: Any) -> tuple[str, str]:
-        """A new chat (or ``stored`` reopened) whose first prompt ran on the compute host.
+    def open(self, text: str, earlier: str = "", **params: Any) -> tuple[str, str]:
+        """A new chat whose first prompt ran on the compute host; with ``earlier``, a chat that said that, was
+        closed, and is opened from history for ``text``.
 
         The host owns a chat only when its first prompt beats the agent the parent pre-warms, so it is sent
         at once; a loaded box can still lose that race, and then a fresh chat is tried."""
         for _ in range(5):
-            method, which = ("session.resume", {"session_id": stored}) if stored else ("session.create", {})
+            method, which = "session.create", {}
+            if earlier:
+                old, stored = self.open(earlier, **params)
+                self.settle(old)
+                self.gw.call("session.close", {"session_id": old})
+                method, which = "session.resume", {"session_id": stored}
             made = self.gw.call(method, {"cols": 80, "source": "desktop", **which, **params}, timeout=BOOT_S)
             sid, start = made["session_id"], self.gw.event_count()
             reply = self.gw.call("prompt.submit", {"session_id": sid, "text": text}, timeout=TURN_S)
             self.finish(sid, start)
             if reply.get("turn_isolation"):
-                stored = stored or made["stored_session_id"]
+                stored = stored if earlier else made["stored_session_id"]
                 self.stores[stored] = (self.profile if "profile" in params else self.hermes_home) / "state.db"
                 return sid, stored
-            assert stored is None, "the reopened chat ran in the parent"
         raise AssertionError("no chat reached the compute host" + self.gw.tail())
+
+    def open_in_parent(self, text: str) -> tuple[str, str]:
+        """A new chat whose agent the parent pre-warmed first, so its turns never use the compute host."""
+        start = self.gw.event_count()
+        made = self.gw.call("session.create", {"cols": 80, "source": "desktop"}, timeout=BOOT_S)
+        sid, stored = made["session_id"], made["stored_session_id"]
+        assert self.gw.wait_event(lambda e: e.get("session_id") == sid and e["type"] == "session.info"
+                                  and not e["payload"].get("lazy"), timeout=BOOT_S, start=start), self.gw.tail()
+        self.stores[stored] = self.hermes_home / "state.db"
+        self.ask(sid, text, hosted=False)
+        return sid, stored
+
+    def settle(self, sid: str) -> None:
+        """Wait until the previous turn has ended in the parent too."""
+        def idle() -> bool:
+            live = self.gw.call("session.active_list")["sessions"]
+            return all(row["status"] == "idle" for row in live if row["id"] == sid)
+        wait_until(idle, timeout=TURN_S, interval=0.05, what="the previous turn to settle")
 
     def finish(self, sid: str, start: int) -> None:
         done = self.gw.wait_event(
@@ -80,20 +103,18 @@ class Desk:
         assert done is not None and done["payload"]["status"] == "complete", (done, self.gw.tail())
 
     def submit(self, sid: str, text: str, **params: Any) -> dict[str, Any]:
-        """The raw reply, sent once the previous turn has settled in the parent too."""
-        def idle() -> bool:
-            live = self.gw.call("session.active_list")["sessions"]
-            return all(row["status"] == "idle" for row in live if row["id"] == sid)
-        wait_until(idle, timeout=TURN_S, interval=0.05, what="the previous turn to settle")
+        """The raw reply."""
+        self.settle(sid)
         return self.gw.wait_response(
             self.gw.send("prompt.submit", {"session_id": sid, "text": text, **params}), TURN_S)
 
-    def ask(self, sid: str, text: str, **params: Any) -> dict[str, Any]:
-        """Submit, require the isolated path, and wait for the turn to end."""
+    def ask(self, sid: str, text: str, *, hosted: bool = True, **params: Any) -> dict[str, Any]:
+        """Submit, require the expected path, and wait for the turn to end."""
         start = self.gw.event_count()
         frame = self.submit(sid, text, **params)
         assert "error" not in frame, (frame, self.gw.tail())
-        assert frame["result"]["status"] == "streaming" and frame["result"]["turn_isolation"] is True, frame
+        assert frame["result"]["status"] == "streaming", frame
+        assert bool(frame["result"].get("turn_isolation")) is hosted, frame
         self.finish(sid, start)
         return frame["result"]
 
@@ -145,8 +166,11 @@ def desk(tmp_path_factory: pytest.TempPathFactory):
 
 
 def test_the_gateway_advertises_it(desk: Desk) -> None:
+    """The app shows Edit and Retry only when all three hold."""
     caps = desk.gw.call("mobile.capabilities")
-    assert "message_rewind" in caps["features"] and caps["feature_versions"]["message_rewind"] == 1
+    assert caps["protocol_version"] == 1
+    assert "message_rewind" in caps["features"]
+    assert caps["feature_versions"]["message_rewind"] == 1
 
 
 def test_edits_of_a_new_chat_reach_the_store_and_the_model(desk: Desk) -> None:
@@ -186,6 +210,55 @@ def test_edits_of_a_new_chat_reach_the_store_and_the_model(desk: Desk) -> None:
     assert len(desk.rows(stored)) == len({r["id"] for r in desk.rows(stored)})
 
 
+@pytest.mark.parametrize("hosted", [True, False])
+def test_edit_retry_and_undo_work_wherever_the_chat_runs(desk: Desk, hosted: bool) -> None:
+    """``hosted``: the compute host runs the chat. Otherwise the parent pre-warmed its agent and runs it."""
+    sid, stored = (desk.open if hosted else desk.open_in_parent)("one")
+    for text in ("two", "three"):
+        desk.ask(sid, text, hosted=hosted)
+    result = desk.cut(sid, stored, "three", "three, edited", hosted=hosted)
+    assert result["survivor_row_id_map"]
+    assert desk.sent() == ["one", "re: one", "two", "re: two", "three, edited"]
+
+    desk.settle(sid)
+    retry = desk.gw.call("command.dispatch", {"session_id": sid, "name": "retry", "arg": ""})
+    assert (retry["type"], retry["message"]) == ("send", "three, edited")
+    assert desk.live(stored) == ["one", "re: one", "two", "re: two"]
+    desk.ask(sid, retry["message"], hosted=hosted)
+    assert desk.sent() == ["one", "re: one", "two", "re: two", "three, edited"]
+
+    desk.settle(sid)
+    undo = desk.gw.call("command.dispatch", {"session_id": sid, "name": "undo", "arg": "2"})
+    assert (undo["type"], undo["message"]) == ("prefill", "two")
+    assert desk.live(stored) == ["one", "re: one"]
+    desk.ask(sid, "four", hosted=hosted)
+    assert desk.sent() == ["one", "re: one", "four"]
+
+    desk.settle(sid)
+    assert desk.gw.call("session.undo", {"session_id": sid})["removed"] == 2
+    desk.ask(sid, "five", hosted=hosted)
+    assert desk.sent() == ["one", "re: one", "five"]
+    assert desk.live(stored) == ["one", "re: one", "five", "re: five"]
+    # Every dropped message is still stored, once.
+    assert sorted(r["content"] for r in desk.rows(stored) if not r["active"] and not r["content"].startswith("re: ")) \
+        == ["four", "three", "three, edited", "three, edited", "two"]
+
+
+def test_compacting_straight_after_undo_does_not_bring_the_turn_back(desk: Desk) -> None:
+    """No turn follows an /undo, so the host must hear of the cut before it compacts its own list."""
+    sid, stored = desk.open("question 0 " + "x" * 8000)
+    for n in range(1, 7):
+        desk.ask(sid, f"question {n} " + "x" * 8000)
+    desk.settle(sid)
+    desk.gw.call("command.dispatch", {"session_id": sid, "name": "undo", "arg": ""})
+    assert not any("question 6" in text for text in desk.live(stored))
+    compacted = wait_until(lambda: _compress(desk, sid), timeout=TURN_S, interval=0.1, what="the chat to compact")
+    assert compacted["removed"] > 0, compacted["summary"]
+    assert not any("question 6" in text for text in desk.live(stored))
+    desk.ask(sid, "after")
+    assert not any("question 6" in text for text in desk.sent())
+
+
 def test_a_named_profile_cuts_its_own_store(desk: Desk) -> None:
     sid, stored = desk.open("one", profile="side")
     desk.ask(sid, "two")
@@ -195,9 +268,7 @@ def test_a_named_profile_cuts_its_own_store(desk: Desk) -> None:
 
 
 def test_a_chat_opened_from_history_can_edit_a_turn_sent_since(desk: Desk) -> None:
-    sid, stored = desk.open("old")
-    desk.gw.call("session.close", {"session_id": sid})
-    sid, _ = desk.open("new", stored)
+    sid, stored = desk.open("new", earlier="old")
     desk.ask(sid, "newer")
     desk.cut(sid, stored, "newer", "newer, edited")
     assert desk.live(stored) == ["old", "re: old", "new", "re: new", "newer, edited", "re: newer, edited"]

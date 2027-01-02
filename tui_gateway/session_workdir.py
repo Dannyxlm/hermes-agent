@@ -965,6 +965,8 @@ def _rewind_active_session_history(
     installed = [message.copy() for message in installed]
     session["history"] = installed
     session["history_version"] = int(session.get("history_version", 0)) + 1
+    if session.get("_compute_host_active"):
+        session["_host_history_cut"] = True  # the next frame to the host carries this history
     agent = session.get("agent")
     if agent is not None:
         agent._session_messages = installed

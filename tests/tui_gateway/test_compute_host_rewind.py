@@ -84,6 +84,18 @@ def test_an_unreadable_store_refuses_the_cut(hosted, monkeypatch):
     assert transcript_rows(hosted.db, KEY, TranscriptRead(view=TranscriptView.ALL)) == before
 
 
+@pytest.mark.parametrize("method, params", [
+    ("command.dispatch", {"name": "retry", "arg": ""}), ("command.dispatch", {"name": "undo", "arg": ""}),
+    ("session.undo", {})])
+def test_undo_and_retry_refuse_an_unreadable_store(hosted, monkeypatch, method, params):
+    before = transcript_rows(hosted.db, KEY, TranscriptRead(view=TranscriptView.ALL))
+    hosted.session["agent_ready"].set()
+    monkeypatch.setattr(server, "_load_durable_truncation_history", lambda *_a, **_k: None)
+    reply = server.handle_request({"id": "r", "method": method, "params": {"session_id": SID, **params}})
+    assert reply["error"]["code"] == 5008 and "could not be read" in reply["error"]["message"]
+    assert transcript_rows(hosted.db, KEY, TranscriptRead(view=TranscriptView.ALL)) == before
+
+
 @pytest.mark.parametrize("cut", [True, False])
 def test_the_host_drops_the_cut_turns_even_when_the_edited_turn_dies(monkeypatch, tmp_path, cut):
     """Each turn re-reads the store, so the model is safe either way; ``/compress`` summarizes the host's own list,
