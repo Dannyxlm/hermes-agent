@@ -1091,6 +1091,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return
         turn_state = self._session_state(session_key).turn
         turn_state.agent, turn_state.ctx = agent_holder[0], turn_ctx
+        running = turn_state.running_event()
+        if turn_ctx.reply_expected is False and running is not None and running.reply_expected is not False:
+            # A person wrote into a scheduled wake before this promotion, so only the event knows.
+            turn_ctx.reply_expected = running.reply_expected
+            turn_state.agent._silence_marker_needs_reply = True
         if self._draining:
             self._update_runtime_status("draining")
 

@@ -42,7 +42,8 @@ def _saved_wake(home, session_id):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('sender, reply', [
-    ('wake', SILENT), ('wake', ANSWER), ('wake_a_person_joined', SILENT), ('wake_a_person_joined', ANSWER), ('person', SILENT),
+    ('wake', SILENT), ('wake', ANSWER), ('wake_a_person_joined', SILENT), ('wake_a_person_joined', ANSWER),
+    ('wake_a_person_joined_before_its_agent', ANSWER), ('wake_a_person_joined_after_its_agent', ANSWER), ('person', SILENT),
     ('person_with_a_wakes_id', SILENT)])
 async def test_only_a_scheduled_wake_may_end_in_silence(sender, reply, tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
@@ -52,15 +53,17 @@ async def test_only_a_scheduled_wake_may_end_in_silence(sender, reply, tmp_path,
     steers = []
     answered = []
 
+    def steer(generation):
+        params = {'session_id': ref.session_id, 'text': 'Did it pass?', 'execution_generation': generation}
+        sent = correct(SimpleNamespace(authority=authority, actor=actor), ref, params, verb='steer')
+        steers.append(asyncio.run_coroutine_threadsafe(sent, loop).result(timeout=10)['status'])
+
     def respond(_request):
         if steers and reply == ANSWER and not answered:
             answered.append(True)
             return ToolCall('todo_list', {}, text=ANSWER)  # the answer, then only a marker to close the turn
         if sender == 'wake_a_person_joined' and not steers:
-            params = {'session_id': ref.session_id, 'text': 'Did it pass?',
-                      'execution_generation': authority.executing[ref.session_id]}
-            steer = correct(SimpleNamespace(authority=authority, actor=actor), ref, params, verb='steer')
-            steers.append(asyncio.run_coroutine_threadsafe(steer, loop).result(timeout=10)['status'])
+            steer(authority.executing[ref.session_id])
             return ToolCall('todo_list', {})  # his words join this turn after the tool, before its last reply
         return Text(SILENT if answered else reply, chunk_chars=4)
 
@@ -80,6 +83,16 @@ async def test_only_a_scheduled_wake_may_end_in_silence(sender, reply, tmp_path,
             frames = []
             live.event_stream.observers.add(lambda frame: frames.append(frame['params']))
             request_id, text = _saved_wake(authority.persistence.scope.profile_dir, ref.session_id)
+            adopt = authority.adopt_agent
+
+            def adopt_around_a_steer(session_id, generation, agent):
+                if sender.endswith('before_its_agent'):
+                    steer(generation)
+                adopt(session_id, generation, agent)
+                if sender.endswith('after_its_agent'):
+                    steer(generation)
+
+            monkeypatch.setattr(authority, 'adopt_agent', adopt_around_a_steer)
             if sender == 'person':
                 request_id = 'typed'
             if sender.startswith('person'):
@@ -95,7 +108,7 @@ async def test_only_a_scheduled_wake_may_end_in_silence(sender, reply, tmp_path,
             rows = conversation(authority.persistence, target, ConversationRequest(view=TranscriptView.ALL))
             final = next(r for r in reversed(rows) if r['role'] == 'assistant')
             assert complete['outcome'] == 'completed'
-            assert steers == (['queued'] if sender == 'wake_a_person_joined' else [])
+            assert steers == (['queued'] if sender.startswith('wake_a_person_joined') else [])
             if sender != 'wake' and reply == SILENT:
                 assert WARNING in complete['text']
             elif reply == SILENT:
