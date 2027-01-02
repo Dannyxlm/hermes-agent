@@ -186,8 +186,11 @@ def assign_modes(batches: list[dict]) -> None:
 MEMORY_BEACON = re.compile(r'^mem:fp(\d+):va(\d+):ph(\d+)(?::(cap|vg)[^\s]*)?$')
 VOICE_BEACON = re.compile(r'^vmem:([^:]+)(?::fp(-?\d+))?(?::d(-?\d+))?')
 HITCH = 'main_thread_hitch'
+# What the app writes beside a freeze or a wake to explain it: stack, counters, CPU, how long ago it was left, the cost
+# of a background redraw. The freeze (``main_thread_*``) is the failure and is filed; these only describe it.
+_DETAIL_CONTEXT = re.compile(r'^(?:stk[a-z]?|stall_[a-z]+|bg_(?:alive|stall|wake)|redraw_bg)(?::|$)')
 # These carry a duration in ``code``; every distinct value would otherwise be its own signature.
-_DURATION_CONTEXT = re.compile(r'^(?:main_thread_|stall_)')
+_DURATION_CONTEXT = re.compile(r'^main_thread_')
 _DYNAMIC = re.compile(
     r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'  # UUID
     r'|\d{8}_\d{6}_[0-9a-f]{4,32}'                                                  # Hermes session id
@@ -218,8 +221,11 @@ def event_signature(event: dict) -> tuple | None:
         if is_memory_beacon(event):
             return None
         context, code = event.get('context') or '-', event.get('code')
-        if event.get('domain') == 'app' and _DURATION_CONTEXT.match(context):
-            code = duration_bucket(code or 0)
+        if event.get('domain') == 'app':
+            if _DETAIL_CONTEXT.match(context):
+                return None
+            if _DURATION_CONTEXT.match(context):
+                code = duration_bucket(code or 0)
         return ('error', event.get('domain'), code, normalize(context), event.get('screen') or '-')
     if kind == 'rpc' and event.get('outcome') in FAILED:
         return ('rpc', normalize(event.get('method')), event.get('outcome'), event.get('code', '-'))
