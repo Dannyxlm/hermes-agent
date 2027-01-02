@@ -1548,18 +1548,96 @@ async def get_session_messages(
     # Keep the number of materialized pages bounded by the transcript pool.
     # Requeueing after each stage retained whole pages behind newer DB reads.
     http = request is not None
+    # Delta suffixes (`after_row_id` / `have_cursor`) are never revalidated via ETag.
+    early_304_eligible = http and after_row_id is None and have_cursor is None
 
     heal_out: list = []
 
     def render():
-        payload = _session_messages_payload(
-            session_id, profile, limit, offset, order, view, parsed_cursor,
-            mobile_or_display=mobile_or_display, effective_inline_images=effective_inline_images,
-            display_only=display_only, tool_preview_chars=tool_preview_chars,
-            tool_arg_preview_chars=tool_arg_preview_chars, omit_reasoning=bool(omit_reasoning),
-            delta_requested=delta_requested, after_row_id=after_row_id, have_cursor=have_cursor,
-            heal_out=heal_out)
-        return _conditional_list_response(request, payload) if http else payload
+        from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+        from hermes_cli.web_routers.messages_etag_cache import (
+            make_messages_cache_key,
+            record_rendered_page,
+            try_early_304,
+        )
+        from utils.image_probe import collect_probed_image_paths
+
+        cache_key = None
+        db_path = None
+        db_dv_before = None
+        profile_home = None
+        serving = _serving_profile(profile)
+        if early_304_eligible:
+            profile_home = _history_profile_home(profile)
+            cache_key = make_messages_cache_key(
+                profile_home=profile_home,
+                serving_profile=serving,
+                session_id=session_id,
+                limit=limit,
+                offset=offset,
+                order=order,
+                view_name=view.value,
+                mobile_or_display=mobile_or_display,
+                effective_inline_images=effective_inline_images,
+                display_only=bool(display_only),
+                tool_preview_chars=tool_preview_chars,
+                tool_arg_preview_chars=tool_arg_preview_chars,
+                omit_reasoning=bool(omit_reasoning),
+                before_cursor=before_cursor,
+                return_cursor=bool(return_cursor),
+                gzip_minimum=request.scope.get("hermes.gzip_minimum") if request is not None else None,
+            )
+            early = try_early_304(
+                request=request,
+                cache_key=cache_key,
+                profile=profile,
+                session_id=session_id,
+                serving_profile=serving,
+                with_db=_with_db,
+                resolve_session_id=_resolve_session_id,
+                history_session_id=_history_session_id,
+            )
+            if early is not None:
+                return early
+            db_path = _session_db_path_for_profile(profile)
+            db_dv_before = sqlite_data_version_token(db_path)
+
+        with collect_probed_image_paths() as probed_images:
+            payload = _session_messages_payload(
+                session_id, profile, limit, offset, order, view, parsed_cursor,
+                mobile_or_display=mobile_or_display, effective_inline_images=effective_inline_images,
+                display_only=display_only, tool_preview_chars=tool_preview_chars,
+                tool_arg_preview_chars=tool_arg_preview_chars, omit_reasoning=bool(omit_reasoning),
+                delta_requested=delta_requested, after_row_id=after_row_id, have_cursor=have_cursor,
+                heal_out=heal_out)
+        if not http:
+            return payload
+        response = _conditional_list_response(request, payload)
+        if (
+            cache_key is not None
+            and db_path is not None
+            and profile_home is not None
+            and not heal_out
+            and (not return_cursor or "history_cursor" in payload)
+            and (etag := response.headers.get("etag"))
+        ):
+            record_rendered_page(
+                cache_key=cache_key,
+                etag=etag,
+                db_path=db_path,
+                db_data_version_before=db_dv_before,
+                profile_home=profile_home,
+                profile=profile,
+                session_id=session_id,
+                serving_profile=serving,
+                display_only=bool(display_only),
+                effective_inline_images=effective_inline_images,
+                probed_image_paths=probed_images,
+                with_db=_with_db,
+                resolve_session_id=_resolve_session_id,
+                history_session_id=_history_session_id,
+            )
+        return response
 
     response = await _on_transcript_pool(render)
     if heal_out:

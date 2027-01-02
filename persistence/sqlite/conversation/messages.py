@@ -16,7 +16,7 @@ from persistence.conversation.messages import (
     HeldCoverage, HeldMessage, HistoryDeltaRequest, HistoryDeltaSnapshot, MarkerPurgeReport, MessageRecord, MessageStorageState, NewMessage, PagedMessage, PromptPage,
     PrUrlHit, PrunedRowChange, PruneRewriteResult, Reaction, ReadCheck, ReplaceMode, ReplaceResult, ResumeConversations,
     RewindPlan, RowDisposition, RowOutcome, RowStamp, RowUids, SegmentPage, SessionTimeline, TimelineEntry,
-    TranscriptPage, TranscriptRead, TranscriptRow, TranscriptView,
+    TranscriptETagProbe, TranscriptPage, TranscriptRead, TranscriptRow, TranscriptView,
     UnseenReaction, UserTurnRewind, Watermark,
 )
 from persistence.core.identity import JsonValue, MessageId, SessionId
@@ -976,6 +976,18 @@ class SQLiteMessageRepository:
             has_more=raw.get("has_more", False),
             next_cursor=raw.get("next_cursor"),
         )
+
+    def read_transcript_etag_probe(
+        self, session_id: SessionId, *, compute_fingerprint: bool = False
+    ) -> Optional[TranscriptETagProbe]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            probed = history_delta.read_transcript_etag_probe(
+                holder, str(session_id), compute_fingerprint=compute_fingerprint
+            )
+        if probed is None:
+            return None
+        return TranscriptETagProbe(lineage_ids=probed[0], fingerprint=probed[1])
 
 
 register_repository("messages", SQLiteMessageRepository)

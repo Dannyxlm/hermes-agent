@@ -586,6 +586,14 @@ class HistoryDeltaRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class TranscriptETagProbe:
+    """Quiet-session lineage and optional Tier-2 metadata/aggregate fingerprint for early-304 checks."""
+
+    lineage_ids: tuple[str, ...]
+    fingerprint: Optional[tuple[Any, ...]] = None
+
+
+@dataclass(frozen=True, slots=True)
 class HistoryDeltaSnapshot:
     """Atomic history delta/baseline snapshot read from one consistent transaction."""
 
@@ -1560,4 +1568,10 @@ class MessageRepository(Protocol):
 
     def read_history_delta(self, request: HistoryDeltaRequest) -> HistoryDeltaSnapshot:
         """Read one atomic baseline or bounded append-delta snapshot with its stateless cursor witness."""
+        ...
+
+    def read_transcript_etag_probe(
+        self, session_id: SessionId, *, compute_fingerprint: bool = False
+    ) -> Optional[TranscriptETagProbe]:
+        """Return quiet-session lineage and optional metadata/aggregate fingerprint, or None if active/unavailable."""
         ...
