@@ -121,6 +121,16 @@ def prewarm_compute_host_async(cfg: dict | None = None) -> threading.Thread | No
     return thread
 
 
+def _hosted_transcript(session: dict, sid: str) -> list | None:
+    """A host-owned chat's live rows from the store, one message per row; None when they cannot be read.
+
+    The host runs the turns, so ``history`` here stays what the chat held when it was opened. Only the routing
+    fields are passed on: an agent this process pre-warmed never ran a turn and can name a rotated-away session."""
+    owner = {key: session.get(key) for key in ("session_key", "profile_home")}
+    return _load_durable_truncation_history(  # ty: ignore[unresolved-reference]  # server globals
+        owner, sid, repair_alternation=False)
+
+
 def _compute_host_turn_frame(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
@@ -130,6 +140,7 @@ def _compute_host_turn_frame(
     with session["history_lock"]:
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
+        history_cut = session.pop("_host_history_cut", False)
         attached_images = list(image_paths if image_paths is not None else session.get("attached_images", []))
         # Staged audio/video ride the same frame (a queued prompt's image_paths already carries its clips).
         attached_media = [] if image_paths is not None else list(session.get("attached_media") or [])
@@ -138,6 +149,7 @@ def _compute_host_turn_frame(
         "session_key": session.get("session_key") or sid, "text": text,
         **({"display_kind": display_kind} if display_kind else {}), "history": history,
         **({"display_metadata": display_metadata} if display_metadata else {}),
+        **({"history_cut": True} if history_cut else {}),
         "history_version": history_version, "cols": int(session.get("cols", 80) or 80),
         "cwd": _session_cwd(session),
         # Workspace provenance rides with the cwd: a sandbox backend registers an unpicked host cwd as nothing.

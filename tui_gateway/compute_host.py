@@ -360,6 +360,11 @@ class ComputeHost:
                 if session.get("running"):
                     self._reply("turn.error", sid, request_id, message="session busy")
                     return
+                if frame.get("history_cut"):
+                    # The parent cut the chat. The turn re-reads the store, but a turn that dies first would leave
+                    # the dropped turns in this list, which /compress summarizes.
+                    session["history"] = list(frame["history"])
+                    session["history_version"] = int(session.get("history_version", 0)) + 1
                 session.update(running=True, _turn_cancel_requested=False, last_active=time.time())
                 session.pop("_notif_turn_claim", None)
                 server._start_inflight_turn(session, inflight)
