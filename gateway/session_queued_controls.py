@@ -21,6 +21,7 @@ from gateway.session_persistence import authority_persistence
 from persistence.authority.admissions import QueuedReplacement, steer_replayed, SteerTransfers
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
+from session_rules.queue_order import alert_source
 
 # A steer carries plain text and its presentation only. Attachments, finite runs, classic-CLI turns,
 # native envelopes and automation rows are whole turns: neither verb may drop what they carry.
@@ -64,6 +65,14 @@ def _interactive(authority, session_id):
                 return False
         sources[session_id] = source
     return source in _INTERACTIVE_SOURCES
+
+
+def is_automatic(row):
+    """Whether a pending row is shown as automatic: it carries the descriptor ``session_automation.admission_display``
+    reads its card from, or is an alert sent as an ordinary prompt (``session_rules.queue_order``)."""
+    payload = row['payload']
+    return bool(payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation')
+                or alert_source(row['request_id'], payload))
 
 
 def queued_controls(authority, row):

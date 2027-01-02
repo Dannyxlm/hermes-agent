@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from persistence.core.errors import AuthorityRefusal
+from session_rules.display_kinds import notice_presentation
 from session_rules.turns import describe_skill_invocation
 
 HIDDEN = 'hidden'
@@ -24,6 +25,23 @@ def submit_display_fields(params):
     return {key: params[key] for key in _SUBMIT_FIELDS if key in params}
 
 
+def notice_display(title, bodies, **metadata):
+    """The committed presentation of a server notice: a titled card over the reports it carries, never a user bubble."""
+    return {'kind': 'internal_notification',
+            'metadata': {'display_text': title, 'results': [{'body': body} for body in bodies], **metadata}}
+
+
+def _is_alert_notice(committed):
+    """Whether *committed* is exactly what ``session_queue_batch`` commits for a turn of several alerts."""
+    metadata = committed.get('metadata')
+    results = metadata.get('results') if isinstance(metadata, dict) else None
+    if (not isinstance(results, list) or not results or not isinstance(metadata.get('display_text'), str)
+            or not all(isinstance(result, dict) and isinstance(result.get('body'), str) for result in results)):
+        return False
+    return committed == notice_display(metadata['display_text'], [result['body'] for result in results],
+                                       **notice_presentation())
+
+
 def admit_display(params, *, thread_notice=False):
     """Wire ``display_kind`` / ``title_preview`` -> committed ``display_v1`` (``{}`` when absent).
 
@@ -35,10 +53,10 @@ def admit_display(params, *, thread_notice=False):
     if preview is not None and not isinstance(preview, str):
         raise AuthorityRefusal('invalid_params')
     committed = {}
-    if kind:
-        committed['kind'] = kind
     if kind == 'internal_notification':
-        committed['metadata'] = {'display_text': 'Thread update', 'results': [{'body': params['text']}]}
+        committed = notice_display('Thread update', [params['text']])
+    elif kind:
+        committed['kind'] = kind
     if preview and preview.strip():
         committed['title_preview'] = preview[:_TITLE_PREVIEW_LIMIT]
     if params.get('reply_to') is not None:
@@ -55,6 +73,8 @@ def restore_display(committed):
     admission validator: only an object admission itself could have committed is accepted."""
     if not isinstance(committed, dict) or not committed or set(committed) - {'kind', 'title_preview', 'metadata', 'reply_to'}:
         raise AuthorityRefusal('invalid_params')
+    if _is_alert_notice(committed):
+        return committed
     wire = {'display_kind': committed.get('kind'), 'title_preview': committed.get('title_preview'),
             **({'reply_to': committed['reply_to']} if committed.get('reply_to') else {})}
     notice = committed.get('kind') == 'internal_notification'

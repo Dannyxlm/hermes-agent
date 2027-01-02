@@ -3,8 +3,8 @@
 A turn lost across an owner restart is fenced ``unknown``: it is never replayed, because its side
 effects are unknown. An automation delivery has nobody to ask: a cron run (``CRON_PRINCIPAL_ID``),
 a process completion or heartbeat (``automation:<route>``, ``local_automation_v1``, a native
-envelope's ``automation`` block) or a webhook delivery (``webhook_delivery``) or a Kanban card
-attempt (``kanban_card_v1``, set by the dispatcher) or a scheduled wake into an existing chat (proven by
+envelope's ``automation`` block), a webhook delivery (``webhook_delivery``), a Kanban card
+attempt (``kanban_card_v1``, set by the dispatcher), a T3 watch or a scheduled wake into an existing chat (proven by
 the scheduler's own saved record, ``cron.session_delivery.admitted_wake``). Pausing on it stalls every message queued
 behind it until an operator notices (a Bot Chat sat ten hours behind one).
 
@@ -31,6 +31,7 @@ import time
 from functools import partial
 
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+from session_rules.queue_order import T3_WATCH, wake_source
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,9 @@ def is_unattended(row) -> bool:
         return True
     payload = row.get('payload') or {}
     native = payload.get('native_text_v1') or {}
+    # A T3 watch: the watcher is done once its wake is admitted, and never reads how the turn ended.
+    if wake_source(row.get('request_id'), payload) == T3_WATCH:
+        return True
     # A webhook delivery: the provider already got its 202 and nobody can be asked to resend it.
     # A Kanban card attempt (#134889 KB-8): the dispatcher's marker, committed only by
     # ``SessionAuthority.submit(_kanban_card=...)``; a card row main minted without it still pauses.

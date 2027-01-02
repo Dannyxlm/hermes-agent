@@ -42,17 +42,21 @@ import asyncio
 from dataclasses import asdict
 from functools import partial
 
+from session_rules.queue_order import queue_key
+
 
 def next_queued(pending):
-    """Mirror the transactional claim: redirects first, otherwise keep admission order."""
+    """Mirror the transactional claim: redirects first, then arrival order with automatic alerts last."""
     return min((row for row in pending if row['status'] == 'queued'),
                key=queue_order, default=None)
 
 
 def queue_order(row):
-    """Active rows first, then queued corrections before ordinary messages."""
-    queued = row['status'] == 'queued'
-    return queued, queued and row.get('intent') != 'redirect', row.get('seq', 0)
+    """Active rows first, then the queued ones in the order the store claims them."""
+    if row['status'] != 'queued':
+        return False, (False, False, row.get('seq', 0))
+    return True, queue_key(seq=row.get('seq', 0), intent=row.get('intent'), request_id=row.get('request_id'),
+                           payload=row.get('payload'))
 
 
 def is_held(live, request_id):
@@ -67,6 +71,15 @@ def is_held(live, request_id):
 def holds_head(live, first):
     """Whether the drain must leave ``first`` (the FIFO head) queued."""
     return first is not None and is_held(live, first['request_id'])
+
+
+def _held_ahead(live, pending, first):
+    """The held alert that stops the unheld head *first*, or None. Input admitted after a Stop waits behind the rows
+    that Stop held; an alert sorts after that input, so the head's own id no longer shows the hold."""
+    if first is None or first.get('intent') == 'redirect':
+        return None
+    return next((row for row in pending if row['status'] == 'queued' and row['seq'] < first['seq']
+                 and is_held(live, row['request_id'])), None)
 
 
 def queue_held(live, pending):
@@ -158,14 +171,15 @@ async def restore(authority, ref, live):
         authority._publish_pending(ref)
 
 
-async def drain_holds_head(authority, ref, live, first):
+async def drain_holds_head(authority, ref, live, first, pending=()):
     """``holds_head`` for the drain's claim. A view that has neither read nor lifted the stored hold (a
     new owner, a rebuilt ``LiveSession``) reads it first: the head's preflight (a deferred pick, the
     workspace, editor MCP, the local session's reopen write) must not run for a row the store's claim
-    would refuse ``queue_held``."""
+    would refuse ``queue_held``. Returns the held row that stops the drain (the head, or a held alert among
+    *pending* that arrived before it), which the drain re-checks as it exits, or None."""
     if first is not None and not live.hold_version:
         await restore(authority, ref, live)
-    return holds_head(live, first)
+    return first if holds_head(live, first) else _held_ahead(live, pending, first)
 
 
 def reserve(authority, ref, old_admission_id, new_request_id, principal_id, old_request_id=None):

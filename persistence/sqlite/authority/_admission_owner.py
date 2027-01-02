@@ -13,6 +13,7 @@ from persistence.authority.admissions import ActiveReplace, CarrierRewind, Retry
 from persistence.core.errors import AuthorityRefusal
 from session_rules.api_payloads import compacted_api_payload
 from session_rules.automation import folded_payload
+from session_rules.queue_order import is_report, quote_alert
 
 from ..conversation._store.launch_waits import end_root_on_conn
 from ._runtime import (
@@ -255,6 +256,30 @@ def keep_lost_input(holder, conn, row, members, notice):
              and tail['tool_calls'] in (None, '', '[]')
              and (tail['finish_reason'] == 'stop' or tail['display_kind'] == FAILED_TURN_DISPLAY_KIND))
     return None if ended else notice
+
+
+def keep_lost_alerts(holder, conn, row, members):
+    """A lost turn that only carried automatic reports is never run again, so each report its transcript does not
+    hold yet is written there, as the notice it was: the next turn reads it, and nothing is lost with the turn."""
+    import time
+    from session_rules.display_kinds import INTERNAL_NOTIFICATION_DISPLAY_KIND, notice_presentation
+    from ..conversation._store.messages import _append_messages_in_transaction, _decode_content
+    from ._admission_store import _canonical_chain
+    from ._local import local_physical_target
+    reports = [(member['request_id'], json.loads(member['payload_json'])) for member in members]
+    if row['transcript_mark'] is None or not all(is_report(request_id, payload) for request_id, payload in reports):
+        return
+    chain = _canonical_chain(conn, local_physical_target(conn, row['target_session_id']))
+    # Archived rows count: a compaction inside the lost turn moves its message out of the live transcript.
+    written = [str(_decode_content(message[0])) for message in conn.execute(
+        f"SELECT content FROM messages WHERE session_id IN ({','.join('?' * len(chain))}) AND id>? AND role='user'",
+        (*chain, row['transcript_mark']))]
+    lost = [{'role': 'user', 'content': payload['text'], 'timestamp': time.time(),
+             'display_kind': INTERNAL_NOTIFICATION_DISPLAY_KIND, 'display_metadata': notice_presentation()}
+            for _request_id, payload in reports
+            if not any(payload['text'] in text or quote_alert(payload['text']) in text for text in written)]
+    if lost:
+        _append_messages_in_transaction(holder, conn, chain[-1], lost)
 
 
 # A failed settlement: this owner's started claim becomes ``unknown``; a terminal or unknown row keeps its status.
