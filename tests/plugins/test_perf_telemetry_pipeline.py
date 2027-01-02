@@ -151,16 +151,18 @@ def test_the_lines_that_describe_a_freeze_are_not_errors_of_their_own(world):
               'stall_f:body0:rows99:eval0:hidden0', 'stall_c:cpu1900:pct95:rs1', 'stall_h:cpu280:pct93',
               'bg_stall:s2:au0:ck0:rt0:reminf', 'bg_wake:s2:au0:ck0:rt0:reminf', 'bg_alive:s60:au1:ck1:rt1:reminf',
               'redraw_bg:layers4:ms80:cpu60']
+    # Failures that only sound like detail lines: each keeps its own code.
+    failures = ['stall_recovery failed', 'stall_timeout', 'stall_abort:net', 'bg_refresh_failed', 'bg_sync:lost', 'stk']
     events = [error(start + i, context, code=2000, screen='chat') for i, context in enumerate(detail)]
     events += [error(start + 20, 'main_thread_stall', code=2000, screen='chat'),
-               error(start + 21, 'main_thread_stall_end', code=3000, screen='chat'),
-               error(start + 22, 'stall_recovery failed', code=7, screen='chat')]  # a failure that only sounds like one
+               error(start + 21, 'main_thread_stall_end', code=3000, screen='chat')]
+    events += [error(start + 30 + i, context, code=7, screen='chat') for i, context in enumerate(failures)]
     world.batch('2026111001', events, on)
     [batch] = report.load_day(world.root, on)[0]
     assert set(report.signatures([batch])) == {
         ('error', 'app', '>=1000ms', 'main_thread_stall', 'chat'),
         ('error', 'app', '>=1000ms', 'main_thread_stall_end', 'chat'),
-        ('error', 'app', 7, 'stall_recovery failed', 'chat')}
+        *(('error', 'app', 7, context, 'chat') for context in failures)}
 
 
 def test_hitches_and_memory_jumps_are_split_by_what_they_mean(world):

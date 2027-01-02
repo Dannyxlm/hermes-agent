@@ -186,9 +186,10 @@ def assign_modes(batches: list[dict]) -> None:
 MEMORY_BEACON = re.compile(r'^mem:fp(\d+):va(\d+):ph(\d+)(?::(cap|vg)[^\s]*)?$')
 VOICE_BEACON = re.compile(r'^vmem:([^:]+)(?::fp(-?\d+))?(?::d(-?\d+))?')
 HITCH = 'main_thread_hitch'
-# What the app writes beside a freeze or a wake to explain it: stack, counters, CPU, how long ago it was left, the cost
-# of a background redraw. The freeze (``main_thread_*``) is the failure and is filed; these only describe it.
-_DETAIL_CONTEXT = re.compile(r'^(?:stk[a-z]?|stall_[a-z]+|bg_(?:alive|stall|wake)|redraw_bg)(?::|$)')
+# What the app writes to explain itself: a freeze's stack, counters and CPU, whether it was still running in the
+# background, the cost of a background redraw. The freeze (``main_thread_*``) is the failure and is filed; these only
+# describe it. Each is a short head and a colon, so a new failure with a longer name is still filed.
+_DETAIL_CONTEXT = re.compile(r'^(?:stk[a-z]?|stall_[a-z]|bg_(?:alive|stall|wake)|redraw_bg):')
 # These carry a duration in ``code``; every distinct value would otherwise be its own signature.
 _DURATION_CONTEXT = re.compile(r'^main_thread_')
 _DYNAMIC = re.compile(
