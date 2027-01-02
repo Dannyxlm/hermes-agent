@@ -6,6 +6,8 @@ pay at most one ``os.stat()`` per referenced image.
 """
 from collections import OrderedDict
 import copy
+import contextlib
+import contextvars
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -521,9 +523,29 @@ def enrich_message_image_dimensions(
     return {**message, **updates}
 
 
+_PROBED_PATHS_COLLECTOR: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
+    "image_probe_paths_collector", default=None
+)
+
+
+@contextlib.contextmanager
+def collect_probed_image_paths():
+    """Collect local image paths probed during ``enrich_messages_image_dimensions``."""
+    collected: set[str] = set()
+    token = _PROBED_PATHS_COLLECTOR.set(collected)
+    try:
+        yield collected
+    finally:
+        _PROBED_PATHS_COLLECTOR.reset(token)
+
+
 def enrich_messages_image_dimensions(messages: list[dict], *, home: Path | None = None) -> list[dict]:
     """Enrich a list of projected display/history messages sharing a single per-page probe cache."""
     if not messages:
         return messages
     page_cache: dict[str, tuple[int, int] | None] = {}
-    return [enrich_message_image_dimensions(msg, home=home, probe_cache=page_cache) for msg in messages]
+    enriched = [enrich_message_image_dimensions(msg, home=home, probe_cache=page_cache) for msg in messages]
+    collector = _PROBED_PATHS_COLLECTOR.get()
+    if collector is not None and page_cache:
+        collector.update(page_cache.keys())
+    return enriched

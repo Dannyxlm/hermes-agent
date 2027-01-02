@@ -499,3 +499,94 @@ def read_history_delta_snapshot(
         result.update(rows=rows, has_more=has_more, next_cursor=next_cursor,
                       tip_row_id=None, reply_candidates=())
     return result
+
+
+_ETAG_REQUIRED_TRIGGERS = frozenset({
+    "messages_transcript_revision_update",
+    "messages_display_revision_update",
+})
+
+
+def read_transcript_etag_probe(
+    holder: StoreHolder,
+    session_id: str,
+    *,
+    compute_fingerprint: bool = False,
+) -> Optional[tuple[tuple[str, ...], Optional[tuple[Any, ...]]]]:
+    """Return ``(lineage_ids, fingerprint_or_none)`` inside one read snapshot, or ``None`` if
+    the session is missing or has any active lease, compression lock, admission, worker execution,
+    or unsettled local queue receipt."""
+
+    def _read(conn):
+        tables = _table_names(conn)
+        if "sessions" not in tables or "messages" not in tables:
+            return None
+        session = _session_row_on_conn(conn, session_id)
+        if session is None:
+            return None
+        lineage = tuple(resume_chain_on_conn(holder, conn, session_id))
+        if not lineage:
+            return None
+        now = time.time()
+        for seg_id in lineage:
+            if _has_active_execution_state(holder, conn, seg_id, tables, now):
+                return None
+            if "state_meta" in tables and _has_unsettled_local_receipt(conn, seg_id):
+                return None
+
+        if not compute_fingerprint:
+            return (lineage, None)
+
+        triggers = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?)",
+                tuple(_ETAG_REQUIRED_TRIGGERS),
+            ).fetchall()
+        }
+        if not _ETAG_REQUIRED_TRIGGERS <= triggers:
+            return (lineage, None)
+
+        session_cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        needed_s = {
+            "id", "parent_session_id", "started_at", "ended_at",
+            "end_reason", "message_count", "transcript_revision",
+        }
+        needed_m = {
+            "id", "session_id", "active", "compacted", "_compressed_summary",
+            "display_order", "content", "timestamp",
+        }
+        if not (needed_s <= session_cols and needed_m <= msg_cols):
+            return (lineage, None)
+
+        marks = ",".join("?" for _ in lineage)
+        rewind_expr = "COALESCE(rewind_count, 0)" if "rewind_count" in session_cols else "0"
+        s_rows = conn.execute(
+            f"SELECT id, parent_session_id, started_at, ended_at, end_reason, "
+            f"COALESCE(message_count, 0), COALESCE(transcript_revision, 0), {rewind_expr} "
+            f"FROM sessions WHERE id IN ({marks}) ORDER BY id",
+            lineage,
+        ).fetchall()
+        sessions_sig = tuple(tuple(r) for r in s_rows)
+        if len(sessions_sig) != len(set(lineage)):
+            return None
+
+        token_expr = "COALESCE(SUM(COALESCE(token_count, 0)), 0)" if "token_count" in msg_cols else "0"
+        m_row = conn.execute(
+            f"SELECT COUNT(*), COALESCE(MIN(id), 0), COALESCE(MAX(id), 0), COALESCE(SUM(id), 0), "
+            f"COALESCE(SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END), 0), "
+            f"COALESCE(SUM(CASE WHEN compacted = 1 THEN 1 ELSE 0 END), 0), "
+            f"COALESCE(SUM(CASE WHEN _compressed_summary = 1 THEN 1 ELSE 0 END), 0), "
+            f"COALESCE(SUM(COALESCE(display_order, -1)), 0), "
+            f"COALESCE(SUM(LENGTH(COALESCE(content, ''))), 0), "
+            f"COALESCE(SUM(CAST(ROUND(COALESCE(timestamp, 0) * 1000) AS INTEGER)), 0), "
+            f"{token_expr} "
+            f"FROM messages WHERE session_id IN ({marks})",
+            lineage,
+        ).fetchone()
+        if m_row is None:
+            return None
+        return (lineage, (sessions_sig, tuple(m_row)))
+
+    return _in_one_read(holder, _read)
