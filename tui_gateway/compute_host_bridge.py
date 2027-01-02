@@ -121,6 +121,29 @@ def prewarm_compute_host_async(cfg: dict | None = None) -> threading.Thread | No
     return thread
 
 
+def _hosted_transcript(session: dict, sid: str) -> list | None:
+    """A host-owned chat's live rows from the store, one message per row; None when they cannot be read.
+
+    The host runs the turns, so ``history`` here stays what the chat held when it was opened. Only the routing
+    fields are passed on: an agent this process pre-warmed never ran a turn and can name a rotated-away session."""
+    owner = {key: session.get(key) for key in ("session_key", "profile_home")}
+    return _load_durable_truncation_history(  # ty: ignore[unresolved-reference]  # server globals
+        owner, sid, repair_alternation=False)
+
+
+def _sync_hosted_history(rid, session: dict, cmd: str) -> dict | None:
+    """Bring ``history`` of a host-owned chat up to the store before /undo or /retry picks a turn; an error when it
+    cannot be read. Caller holds ``history_lock``. Repaired, as the store's own rewind counts turns."""
+    if not session.get("_compute_host_active"):
+        return None
+    owner = {key: session.get(key) for key in ("session_key", "profile_home")}
+    history = _load_durable_truncation_history(owner)  # ty: ignore[unresolved-reference]  # server globals
+    if history is None:
+        return _err(rid, 5008, f"{cmd}: the stored history could not be read, so nothing was changed")  # ty: ignore[unresolved-reference]
+    session["history"] = history
+    return None
+
+
 def _compute_host_turn_frame(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
@@ -130,6 +153,7 @@ def _compute_host_turn_frame(
     with session["history_lock"]:
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
+        history_cut = session.pop("_host_history_cut", False)
         attached_images = list(image_paths if image_paths is not None else session.get("attached_images", []))
         # Staged audio/video ride the same frame (a queued prompt's image_paths already carries its clips).
         attached_media = [] if image_paths is not None else list(session.get("attached_media") or [])
@@ -138,6 +162,7 @@ def _compute_host_turn_frame(
         "session_key": session.get("session_key") or sid, "text": text,
         **({"display_kind": display_kind} if display_kind else {}), "history": history,
         **({"display_metadata": display_metadata} if display_metadata else {}),
+        **({"history_cut": True} if history_cut else {}),
         "history_version": history_version, "cols": int(session.get("cols", 80) or 80),
         "cwd": _session_cwd(session),
         # Workspace provenance rides with the cwd: a sandbox backend registers an unpicked host cwd as nothing.
@@ -731,6 +756,11 @@ def _send_compute_host_control(
     frame = dict(payload or {})
     frame.setdefault("type", "control")
     frame.setdefault("command", command)
+    if wait and (session := _sessions.get(sid)) is not None:  # ty: ignore[unresolved-reference]
+        # /compress or a save can follow an /undo with no turn between.
+        with _history_lock(session):
+            if session.pop("_host_history_cut", False):
+                frame.update(history_cut=True, history=list(session["history"]))
     return _get_compute_host_supervisor().control(
         sid, route_name=route_name, payload=frame, wait=wait, timeout=timeout,
         on_late_ack=on_late_ack)

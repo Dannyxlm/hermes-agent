@@ -503,7 +503,11 @@ def _archived_user_turns(session, sid, history, cut_index, survivor_ids) -> int:
 def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids):
     """Rewind/regenerate cut under ``history_lock``: ``(err, survivor_fields)``; the fields
     are the client rowId-rebind payload."""
-    history = _history_without_ephemeral_scaffolding(session.get("history", []))
+    hosted = bool(session.get("_compute_host_active") and params.get("confirm_truncate"))
+    history = (_hosted_transcript(session, sid) if hosted  # ty: ignore[unresolved-reference]  # server globals
+               else _history_without_ephemeral_scaffolding(session.get("history", [])))
+    if history is None:
+        return _err(rid, 5008, "the stored history could not be read, so nothing was changed"), {}
     resolved = _resolve_truncation_ordinal(rid, sid, session, params, history)
     ordinal, cut_index, err = resolved[0], resolved[1], resolved[2]
     if err is not None:
@@ -559,22 +563,18 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
     with _session_db(session) as db, _persistence_for(db) as persistence:
         if persistence is not None:
             try:
-                # NULL session_key (old CLI-origin sessions) would trip an FK violation.
                 # ARCHIVE_DROPPED replaces only the live (active=1) rows. In-place compaction (#38763)
                 # keeps the pre-compaction transcript as active=0/compacted=1 rows under this same session
                 # key; a destructive replace would DELETE that durable archive on every edit/regenerate
-                # — the same bug class #80216 fixed for /retry. On an uncompacted session all rows are
-                # active=1, so this is behaviorally identical to the full replace. Archiving: a rewind
-                # overwrites turns the user may not have meant to drop, and this write is the last step
-                # before they are gone — three reported incidents ended here with nothing to restore from
-                # (#70516, #80763, #82756). Soft-archiving keeps them on disk (active=0) and in the FTS
-                # index, so a mis-aimed cut is recoverable instead of terminal. The live transcript is
-                # unchanged. Fall back to session id when session_key is NULL — CLI-origin sessions created
-                # before the session_key default fix have no key, and a replace under None triggers an FK
-                # violation.
+                # — the same bug class #80216 fixed for /retry. Archiving: a rewind overwrites turns the
+                # user may not have meant to drop, and this write is the last step before they are gone —
+                # three reported incidents ended here with nothing to restore from (#70516, #80763, #82756).
+                # Soft-archiving keeps them on disk (active=0) and in the FTS index, so a mis-aimed cut is
+                # recoverable instead of terminal. Fall back to session id when session_key is NULL: CLI-origin
+                # sessions from before its default fix have no key, and a replace under None is an FK violation.
                 truncation_key = session.get("session_key") or sid
                 old_active_row_ids = _row_ids_of(history)
-                if requested_rebind_ids is not None:
+                if requested_rebind_ids is not None and not hosted:  # the hosted read is this set already
                     # Un-repaired pre-write active-id set: a rewritten row must never be
                     # mistaken for an untouched archived/ancestor row.
                     durable_rebind_history = _load_durable_truncation_history(
@@ -585,8 +585,6 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
                 from session_rules.recovery import without_projected_orphans
                 durable = without_projected_orphans(truncated)
                 old_survivor_row_ids = [_message_row_id(message) for message in durable]
-                # Only the live rows: a bare replace would DELETE the compaction archive (active=0
-                # rows) on every edit.  Archived, not deleted: a mis-aimed cut stays recoverable.
                 replaced = persistence.messages.replace_transcript(
                     truncation_key, [_new_message(message) for message in durable], ReplaceMode.ARCHIVE_DROPPED,
                     reject_active_turn_lease=True)
@@ -625,6 +623,8 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
                     row_id_map.setdefault(str(dropped_row_id), None)
     session["history"] = truncated
     session["history_version"] = int(session.get("history_version", 0)) + 1
+    if hosted:
+        session["_host_history_cut"] = True  # the next turn frame hands the host this history
     return None, fields
 
 

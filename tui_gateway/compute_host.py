@@ -360,6 +360,7 @@ class ComputeHost:
                 if session.get("running"):
                     self._reply("turn.error", sid, request_id, message="session busy")
                     return
+                _adopt_history_cut(session, frame)
                 session.update(running=True, _turn_cancel_requested=False, last_active=time.time())
                 session.pop("_notif_turn_claim", None)
                 server._start_inflight_turn(session, inflight)
@@ -631,6 +632,9 @@ class ComputeHost:
         def body(server: Any, sid: str, request_id: Any) -> None:
             route = MUTATOR_ROUTE_TABLE.get(route_name)
             session = server._sessions.get(sid)
+            if session is not None:
+                with session["history_lock"]:
+                    _adopt_history_cut(session, frame)
             error = (f"unclassified route: {route_name}" if route is None
                      else "session not found" if session is None
                      else "session busy" if route == "idle-gated" and session.get("running")
@@ -733,6 +737,14 @@ class ComputeHost:
                 self.emit({"type": "orphan", "old_ppid": self._parent_pid, "ppid": ppid})
                 self.shutdown(reason="orphan")
                 os._exit(0)
+
+
+def _adopt_history_cut(session: dict, frame: dict[str, Any]) -> None:
+    """Take the history the parent cut the chat to; caller holds history_lock. A turn re-reads the store, but
+    /compress summarizes this list, and a turn that dies first would leave the dropped turns in it."""
+    if frame.get("history_cut") and not session.get("running"):
+        session["history"] = list(frame["history"])
+        session["history_version"] = int(session.get("history_version", 0)) + 1
 
 
 def _history_meta(session: dict) -> dict[str, Any]:

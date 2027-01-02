@@ -54,7 +54,7 @@ def _undo_target_error(rid, session, busy):
         original, version, was_running = origin
         if original is not session or was_running or version != session.get("history_version", 0):
             return busy
-    return None
+    return _sync_hosted_history(rid, session, "undo")  # ty: ignore[unresolved-reference]  # server binding
 
 
 def handle_request(req: dict) -> dict | None:
