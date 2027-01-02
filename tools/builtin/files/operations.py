@@ -10,6 +10,7 @@ import base64
 import binascii
 import copy
 import os
+import posixpath
 import re
 import sys
 import difflib
@@ -35,11 +36,12 @@ from tools.builtin.files.binary import has_binary_extension
 from tools.builtin.files.fuzzy import ReplacementTooLarge, boundary_note, fuzzy_find_and_replace
 from agent.file_safety import get_read_block_error, get_write_denied_error
 from tools.builtin.files.models import (
-    EntrySnapshot, ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
+    BackendPath, EntrySnapshot, ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings,
     _strip_bom, _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination,
     page_chunks, settle_tail, skip_dense_prefix, tail_offset, tail_start)
-from tools.builtin.files.lint import LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS
+from tools.builtin.files.lint import (
+    LINTERS_INPROC, Linter, _FAIL_CLOSED_INPROC_EXTS, _refuse_introduced_json_constant)
 from tools.builtin.files.search import Searcher, _bundled_rg
 from tools.builtin.files.v4a import OperationType, apply_v4a_operations, parse_v4a_patch
 from tools.builtin.files import native as _native_io
@@ -189,40 +191,6 @@ def _split_segments(output: str, sentinel: str) -> list[str]:
     always ``sentinel + "\n"`` on its own line; the text after the final sentinel
     is the status segment."""
     return output.split(sentinel + "\n")
-
-
-def _json_nonstandard_constant(text: str) -> Optional[str]:
-    """First NaN/Infinity/-Infinity in ``text`` when it is otherwise valid JSON,
-    else None. ``json.loads`` accepts these JavaScript extensions by default."""
-    if "NaN" not in text and "Infinity" not in text:
-        return None
-    found: list[str] = []
-
-    def note_constant(value: str) -> float:
-        found.append(value)
-        return float("nan")
-
-    try:
-        json.loads(_strip_bom(text)[0], parse_constant=note_constant)
-    except (ValueError, RecursionError):  # unparseable text has no constant to report
-        return None
-    return found[0] if found else None
-
-
-def _refuse_introduced_json_constant(path: str, content: str,
-                                     pre_content: Optional[str]) -> Optional[WriteResult]:
-    """Refuse a JSON write that INTRODUCES a nonstandard constant (strict JSON
-    consumers reject them). A file that already holds one keeps accepting
-    unrelated edits, which is why the lenient syntax gate can't do this check."""
-    constant = _json_nonstandard_constant(content)
-    if constant is None:
-        return None
-    if pre_content is not None and _json_nonstandard_constant(pre_content) is not None:
-        return None
-    return WriteResult(error=(
-        f"Refusing to write '{path}': candidate content uses {constant}, which is "
-        "not valid JSON. The file was NOT created or modified. Use null or a "
-        "string instead and retry."))
 
 
 class MutationGuard(Protocol):
@@ -495,12 +463,16 @@ class Shell:
         """Expand ``~`` / ``~user`` via the backend's shell (its HOME, not the
         host's). A host path under the configured workspace mount is rewritten
         to that container path first, so a Windows drive path is readable
-        inside Docker. Must run BEFORE shell escaping — ~ doesn't expand in quotes."""
+        inside Docker. Must run BEFORE shell escaping — ~ doesn't expand in quotes.
+        Repeating it changes nothing (``BackendPath``)."""
+        return path if not path or isinstance(path, BackendPath) else BackendPath(self._backend_spelling(path))
+
+    def _backend_spelling(self, path: str) -> str:
         host_root, container_root = self.host_mount()
         translated = translate_mounted_host_path(path, host_root, container_root)
         if translated:
             return translated
-        if not path or not path.startswith("~"):
+        if not path.startswith("~"):
             return path
         result = self.run("echo $HOME", cwd=self.lookup_cwd())
         if result.exit_code == 0 and result.stdout.strip():
@@ -1709,11 +1681,24 @@ class ShellFileOperations(FileOperations):
             return ReadResult(error=f"Backend returned invalid binary data for: {path}")
         return ReadResult(base64_content=compact, file_size=file_size, is_binary=True)
 
+    def _opened_path(self, path: str) -> str:
+        """``path`` as a write guard must judge it: the file a command on this backend opens. A relative
+        name is opened in the shell's live directory, never in this process's. Every command ``cd``s to that
+        directory as spelled, so only its ``~`` is expanded: it is never a host path to translate."""
+        path, cwd = self._expand_path(path), self.shell.cwd
+        if not path or path.startswith(("/", "~")) or not cwd.startswith(("/", "~")):
+            return path  # ``~`` is ``_expand_path``'s to resolve; a drive cwd has its own absolute forms
+        return posixpath.join(self._expand_path(cwd) if cwd.startswith("~") else cwd, path)
+
+    def write_denied(self, path: str) -> Optional[str]:
+        """Why writing ``path`` on this backend is refused, or None."""
+        return get_write_denied_error(self._opened_path(path))
+
     def entry_write_denied(self, path: str, verb: str) -> Optional[str]:
         """Why deleting or moving the directory entry ``path`` is refused, or None. An entry operation removes
         the entry itself (a symlink, not its target), so the guards vet the entry as well as the target it
         resolves to. V4A validation calls this too, so a refused entry fails the patch before anything applies."""
-        return get_write_denied_error(self._expand_path(path), verb=verb, entry=True)
+        return get_write_denied_error(self._opened_path(path), verb=verb, entry=True)
 
     def delete_file(self, path: str) -> WriteResult:
         """Delete a single file (directories rejected) via the backend's ``python -c``
@@ -1941,7 +1926,7 @@ class ShellFileOperations(FileOperations):
         Side-effect-free, so an approval preview shows what the write will do. ``on_disk`` stands in for
         the disk probe when an earlier step of the same plan already replaced the target."""
         path = self._expand_path(path)
-        denied = get_write_denied_error(path)
+        denied = self.write_denied(path)
         if denied:
             return WriteResult(error=denied)
         refused = self._reject_unencodable(path, content)
@@ -2068,7 +2053,7 @@ class ShellFileOperations(FileOperations):
         the call (refusal, no match, already applied). ``max_bytes`` bounds both the read and the text the
         replacement may grow to, for a preview."""
         path = self._expand_path(path)
-        denied = get_write_denied_error(path)
+        denied = self.write_denied(path)
         if denied:
             return PatchResult(error=denied)
         data, failed = self._read_exact_bytes(path, max_bytes=max_bytes)
@@ -2129,7 +2114,7 @@ class ShellFileOperations(FileOperations):
         # the apply loop writes in order, so a later refusal would leave earlier edits on disk.
         for op in operations:
             if op.operation in (OperationType.ADD, OperationType.UPDATE):
-                if denied := get_write_denied_error(self._expand_path(op.file_path)):
+                if denied := self.write_denied(op.file_path):
                     return PatchResult(error=denied)
         return apply_v4a_operations(operations, self)
 

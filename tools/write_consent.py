@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Mapping
 
-from agent.file_safety import get_read_block_error, get_write_denied_error
+from agent.file_safety import get_read_block_error
 from tools.approval_diff import MAX_PATHS, FileChange, attach_evidence, display_path, render_changes
 from tools.builtin.files.operations import PreparedWrite, ReplacePlan
 from tools.builtin.files.models import (
@@ -246,7 +246,7 @@ def _refuse_denied(operations: list[PatchOperation], file_ops: Any) -> None:
             verb = op.operation.value.title()
             denials = [file_ops.entry_write_denied(p, verb=verb) for p in (op.file_path, op.new_path) if p]
         else:
-            denials = [get_write_denied_error(file_ops._expand_path(op.file_path))]
+            denials = [file_ops.write_denied(op.file_path)]
         if denied := next(filter(None, denials), None):
             raise ConsentRefused(denied)
 
