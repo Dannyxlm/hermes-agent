@@ -281,6 +281,8 @@ def person_input_joined(authority, ref, *, client=None):
             running.reply_expected = None
             if turn.ctx is not None:
                 turn.ctx.reply_expected = None
+            if hasattr(turn.agent, '_silence_marker_needs_reply'):  # set at turn start, before the person wrote
+                turn.agent._silence_marker_needs_reply = True
         if client is not None:
             setter = getattr(running, 'set_turn_client', None)
             if callable(setter):

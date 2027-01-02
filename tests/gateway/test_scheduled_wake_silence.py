@@ -42,7 +42,7 @@ def _saved_wake(home, session_id):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('sender, reply', [
-    ('wake', SILENT), ('wake', ANSWER), ('wake_a_person_joined', SILENT), ('person', SILENT),
+    ('wake', SILENT), ('wake', ANSWER), ('wake_a_person_joined', SILENT), ('wake_a_person_joined', ANSWER), ('person', SILENT),
     ('person_with_a_wakes_id', SILENT)])
 async def test_only_a_scheduled_wake_may_end_in_silence(sender, reply, tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
@@ -50,15 +50,19 @@ async def test_only_a_scheduled_wake_may_end_in_silence(sender, reply, tmp_path,
     monkeypatch.setenv('OPENAI_API_KEY', 'sk-fake-e2e')
     loop = asyncio.get_running_loop()
     steers = []
+    answered = []
 
     def respond(_request):
+        if steers and reply == ANSWER and not answered:
+            answered.append(True)
+            return ToolCall('todo_list', {}, text=ANSWER)  # the answer, then only a marker to close the turn
         if sender == 'wake_a_person_joined' and not steers:
             params = {'session_id': ref.session_id, 'text': 'Did it pass?',
                       'execution_generation': authority.executing[ref.session_id]}
             steer = correct(SimpleNamespace(authority=authority, actor=actor), ref, params, verb='steer')
             steers.append(asyncio.run_coroutine_threadsafe(steer, loop).result(timeout=10)['status'])
             return ToolCall('todo_list', {})  # his words join this turn after the tool, before its last reply
-        return Text(reply, chunk_chars=4)
+        return Text(SILENT if answered else reply, chunk_chars=4)
 
     with FakeLLMServer(respond) as model:
         write_hermes_home(tmp_path, model.base_url, extra_config=(
@@ -92,7 +96,7 @@ async def test_only_a_scheduled_wake_may_end_in_silence(sender, reply, tmp_path,
             final = next(r for r in reversed(rows) if r['role'] == 'assistant')
             assert complete['outcome'] == 'completed'
             assert steers == (['queued'] if sender == 'wake_a_person_joined' else [])
-            if sender != 'wake':
+            if sender != 'wake' and reply == SILENT:
                 assert WARNING in complete['text']
             elif reply == SILENT:
                 assert complete['text'] == deltas == ''
