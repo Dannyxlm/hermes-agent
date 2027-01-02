@@ -273,9 +273,16 @@ def person_input_joined(authority, ref, *, client=None):
     runner = authority.runner
     peek = getattr(runner, '_peek_session_state', None)
     state = peek(running_key(runner, live.route, ref.session_id)) if peek else None
-    running = state.turn.running_event() if state is not None else None
-    if running is not None:
+    turn = state.turn if state is not None else None
+    running = turn.running_event() if turn is not None else None
+    if turn is not None and running is not None:
         running.clear_turn_origin()
+        if running.reply_expected is False:  # a scheduled wake may end in silence, a person's words may not
+            running.reply_expected = None
+            if turn.ctx is not None:
+                turn.ctx.reply_expected = None
+            if hasattr(turn.agent, '_silence_marker_needs_reply'):  # set at turn start, before the person wrote
+                turn.agent._silence_marker_needs_reply = True
         if client is not None:
             setter = getattr(running, 'set_turn_client', None)
             if callable(setter):
